@@ -653,6 +653,38 @@ function Send-WinGetManifest {
     }
     #endregion
 
+    #region Complete merged pull requests
+    # A merge closes an issue only from the text it writes onto the base branch, and removes a head
+    # branch only when that branch lives in the repository that merged it, so a submission's own pull
+    # request can leave its issue open and its fork branch behind. The pull requests this automation
+    # merged for the package are completed here, on the next run, because they are already out of the
+    # queue by the time their merge lands.
+    if ($Global:DumplingsPreference['Dry']) {
+      $Task.Log('Skip completing merged pull requests in dry mode', 'Info')
+    } else {
+      try {
+        $MergedPullRequests = @(
+          (Find-WinGetGitHubPullRequest -Query "is:pr repo:${UpstreamRepoOwner}/${UpstreamRepoName} is:merged author:$($Script:GitHubTokenUsername) `"$($NewPackageIdentifier)`" in:title" -MaximumResults 20).items |
+            Where-Object -FilterScript { $_.PSObject.Properties['pull_request'] -and $_.pull_request.merged_at } |
+            Sort-Object -Property number -Descending |
+            Select-Object -First 5
+        )
+        foreach ($MergedPullRequest in $MergedPullRequests) {
+          $Completion = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber ([int]$MergedPullRequest.number) -RepoOwner $UpstreamRepoOwner -RepoName $UpstreamRepoName -HeadOwner $OriginRepoOwner
+          if ($Completion.ClosedIssues) {
+            $Task.Log("Closed the issues merged pull request #$($MergedPullRequest.number) named: $($Completion.ClosedIssues -join ', ')", 'Info')
+          }
+          if ($Completion.RemovedBranch) {
+            $Task.Log("Removed the branch $($Completion.RemovedBranch) that merged pull request #$($MergedPullRequest.number) left behind", 'Info')
+          }
+          foreach ($Note in $Completion.Notes) { $Task.Log("Merged pull request #$($MergedPullRequest.number): ${Note}", 'Verbose') }
+        }
+      } catch {
+        $Task.Log("Failed to complete the merged pull requests of ${NewPackageIdentifier}: ${_}", 'Warning')
+      }
+    }
+    #endregion
+
     #region Generate manifests
     # Map the release date to the installer entries
     if ($Task.CurrentState['ReleaseTime']) {

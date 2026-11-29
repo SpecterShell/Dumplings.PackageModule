@@ -732,6 +732,35 @@ Describe 'Select-WinGetGitHubIssueReference' -Tag Unit {
   It 'ignores numbers that name no issue' {
     @(Select-WinGetGitHubIssueReference -Text 'Vendor.Package version 2.0 ships 10 installers').Count | Should -Be 0
   }
+
+  It 'reads only the references a documented keyword precedes' {
+    $Text = "Resolves #12`n`nFollows up on #13, and documents https://example.test/notes"
+
+    (Select-WinGetGitHubIssueReference -Text $Text -RepoOwner Example -RepoName repo -RequireClosingKeyword) -join ',' | Should -Be '#12'
+  }
+
+  It 'accepts every keyword the module states with a closing keyword' {
+    $References = foreach ($Keyword in $DumplingsWinGetGitHubIssueClosingKeywords) {
+      Select-WinGetGitHubIssueReference -Text "$Keyword #7" -RepoOwner Example -RepoName repo -RequireClosingKeyword
+    }
+
+    @($References).Count | Should -Be @($DumplingsWinGetGitHubIssueClosingKeywords).Count
+    @($References | Select-Object -Unique) -join ',' | Should -Be '#7'
+  }
+
+  It 'reads the <Form> form a closing keyword precedes' -ForEach @(
+    @{ Form = "'#' number"; Written = '#12'; Reference = '#12' }
+    @{ Form = "'GH-' number"; Written = 'GH-9'; Reference = '#9' }
+    @{ Form = "'owner/repo#' number"; Written = 'octo-org/octo-repo#100'; Reference = 'octo-org/octo-repo#100' }
+    @{ Form = 'issue URL'; Written = 'https://github.com/octo-org/octo-repo/issues/7'; Reference = 'octo-org/octo-repo#7' }
+    @{ Form = 'pull request URL'; Written = 'https://github.com/octo-org/octo-repo/pull/7'; Reference = 'octo-org/octo-repo#7' }
+  ) {
+    (Select-WinGetGitHubIssueReference -Text "Resolves: $Written" -RepoOwner Example -RepoName repo -RequireClosingKeyword) | Should -Be $Reference
+  }
+
+  It 'ignores a keyword used without a reference and a keyword that ends another word' {
+    @(Select-WinGetGitHubIssueReference -Text 'Fixes the crash on launch. The prefixes #12 is unrelated.' -RepoOwner Example -RepoName repo -RequireClosingKeyword).Count | Should -Be 0
+  }
 }
 
 Describe 'New-WinGetGitHubIssueReference' -Tag Unit {
@@ -812,5 +841,161 @@ Describe 'Get-WinGetGitHubIssueReferencePlace' -Tag Unit {
     }
 
     (Get-WinGetGitHubIssueReferencePlace -RepoOwner Example -RepoName repo) -join ',' | Should -Be 'Body,Title'
+  }
+}
+
+Describe 'Complete-WinGetGitHubMergedPullRequest' -Tag Unit {
+  BeforeAll {
+    function New-TestMergedPullRequest {
+      param (
+        [bool]$Merged = $true,
+        [string]$Title = 'Update: Example.Package version 2.0.0 - Resolves #12',
+        [string]$Body = 'Resolves #12',
+        [string]$HeadRepositoryOwner = 'ForkOwner',
+        [string]$HeadBranch = 'Example.Package-2.0.0-1'
+      )
+      return [pscustomobject]@{
+        number = 5
+        merged = $Merged
+        title  = $Title
+        body   = $Body
+        head   = [pscustomobject]@{
+          ref  = $HeadBranch
+          repo = [pscustomobject]@{ name = 'winget-pkgs'; owner = [pscustomobject]@{ login = $HeadRepositoryOwner } }
+        }
+      }
+    }
+  }
+
+  BeforeEach {
+    $Script:PullRequest = New-TestMergedPullRequest
+    $Script:IssueStates = @{ 12 = 'open' }
+    Mock Get-WinGetGitHubPullRequest -ModuleName WinGetGitHubRepo { $Script:PullRequest }
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo {
+      if ($Uri.AbsolutePath -notmatch '/issues/(?<Number>\d+)$') { return $null }
+      return [pscustomobject]@{ number = [int]$Matches['Number']; state = $Script:IssueStates[[int]$Matches['Number']] }
+    }
+    Mock Get-WinGetGitHubPullRequestForHead -ModuleName WinGetGitHubRepo { @() }
+    Mock Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo {}
+  }
+
+  It 'closes the issue the merge left open and removes the fork branch' {
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    $Result.Merged | Should -BeTrue
+    ($Result.ClosedIssues -join ',') | Should -Be '#12'
+    $Result.RemovedBranch | Should -BeExactly 'ForkOwner:Example.Package-2.0.0-1'
+    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 1 -Exactly -ParameterFilter { $Method -eq 'Patch' -and $Uri.AbsolutePath -eq '/repos/Example/repo/issues/12' }
+    Should -Invoke Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 1 -Exactly -ParameterFilter { $Name -eq 'Example.Package-2.0.0-1' -and $RepoOwner -eq 'ForkOwner' -and $RepoName -eq 'winget-pkgs' }
+  }
+
+  It 'leaves an issue that is already closed alone' {
+    $Script:IssueStates[12] = 'closed'
+
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    @($Result.ClosedIssues).Count | Should -Be 0
+    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 0 -Exactly -ParameterFilter { $Method -eq 'Patch' }
+  }
+
+  It 'keeps the branch of a repository the submission does not own' {
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner 'SomeoneElse'
+
+    $Result.RemovedBranch | Should -BeNullOrEmpty
+    Should -Invoke Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 0 -Exactly
+  }
+
+  It 'keeps a branch an open pull request still uses' {
+    Mock Get-WinGetGitHubPullRequestForHead -ModuleName WinGetGitHubRepo { @([pscustomobject]@{ number = 6 }) }
+
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    $Result.RemovedBranch | Should -BeNullOrEmpty
+    ($Result.Notes -join ' ') | Should -BeLike '*still uses*'
+    Should -Invoke Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 0 -Exactly
+  }
+
+  It 'leaves a pull request that is not merged untouched' {
+    $Script:PullRequest = New-TestMergedPullRequest -Merged $false
+
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    $Result.Merged | Should -BeFalse
+    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 0 -Exactly
+    Should -Invoke Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 0 -Exactly
+  }
+
+  It 'does not close a referenced pull request' {
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo {
+      return [pscustomobject]@{ number = 12; state = 'open'; pull_request = [pscustomobject]@{ url = 'https://api.github.com/repos/Example/repo/pulls/12' } }
+    }
+
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    @($Result.ClosedIssues).Count | Should -Be 0
+    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 0 -Exactly -ParameterFilter { $Method -eq 'Patch' }
+  }
+
+  It 'reports a branch it could not remove instead of failing' {
+    Mock Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo { throw 'Reference does not exist' }
+
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    $Result.RemovedBranch | Should -BeNullOrEmpty
+    ($Result.Notes -join ' ') | Should -BeLike '*already absent*'
+    ($Result.ClosedIssues -join ',') | Should -Be '#12'
+  }
+
+  It 'reads only the references a documented keyword precedes' {
+    $Script:PullRequest = New-TestMergedPullRequest -Title "Resolves #12`n`nFollows up on #13, and documents https://example.test/notes" -Body ''
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo { [pscustomobject]@{ state = 'open' } }
+
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    ($Result.ClosedIssues -join ',') | Should -Be '#12'
+  }
+
+  It 'accepts every keyword the module states' {
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo { [pscustomobject]@{ state = 'open' } }
+
+    $Closed = foreach ($Keyword in $DumplingsWinGetGitHubIssueClosingKeywords) {
+      $Script:PullRequest = New-TestMergedPullRequest -Title "$Keyword #7" -Body ''
+      (Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner).ClosedIssues
+    }
+
+    @($Closed).Count | Should -Be @($DumplingsWinGetGitHubIssueClosingKeywords).Count
+    @($Closed | Select-Object -Unique) -join ',' | Should -Be '#7'
+  }
+
+  It 'reads the <Form> form a keyword precedes' -ForEach @(
+    @{ Form = "'#' number"; Written = '#12'; Reference = '#12' }
+    @{ Form = "'GH-' number"; Written = 'GH-9'; Reference = '#9' }
+    @{ Form = "'owner/repo#' number"; Written = 'octo-org/octo-repo#100'; Reference = 'octo-org/octo-repo#100' }
+    @{ Form = 'issue URL'; Written = 'https://github.com/octo-org/octo-repo/issues/7'; Reference = 'octo-org/octo-repo#7' }
+    @{ Form = 'pull request URL'; Written = 'https://github.com/octo-org/octo-repo/pull/7'; Reference = 'octo-org/octo-repo#7' }
+  ) {
+    $Script:PullRequest = New-TestMergedPullRequest -Title "Resolves: $Written" -Body ''
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo { [pscustomobject]@{ state = 'open' } }
+
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    ($Result.ClosedIssues -join ',') | Should -Be $Reference
+  }
+
+  It 'leaves a reference the text states without a keyword out' {
+    $Script:PullRequest = New-TestMergedPullRequest -Title 'Resolves #12 and also #13' -Body ''
+
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    ($Result.ClosedIssues -join ',') | Should -Be '#12'
+  }
+
+  It 'ignores a keyword the text uses without a reference and a keyword inside a word' {
+    $Script:PullRequest = New-TestMergedPullRequest -Title 'Fixes the crash on launch. The prefixes #12 is unrelated.' -Body ''
+
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    @($Result.ClosedIssues).Count | Should -Be 0
+    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 0 -Exactly
   }
 }

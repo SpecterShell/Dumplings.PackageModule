@@ -9,6 +9,12 @@ Set-StrictMode -Version 3
 # https://docs.github.com/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue
 $DumplingsWinGetGitHubIssueClosingKeywords = [string[]]@('close', 'closes', 'closed', 'fix', 'fixes', 'fixed', 'resolve', 'resolves', 'resolved')
 
+# Every form GitHub autolinks as a reference to an issue or a pull request: the '#number', 'GH-number', and
+# 'owner/repo#number' shorthands, and the issue or pull request URL, whose path carries the repository. The
+# host of the URL form is left open because a GitHub Enterprise host serves the same paths under its own name.
+# https://docs.github.com/get-started/writing-on-github/working-with-advanced-formatting/autolinked-references-and-urls#issues-and-pull-requests
+$DumplingsWinGetGitHubIssueReferencePattern = '(?:(?<Owner>[A-Za-z0-9_.-]+)/(?<Repo>[A-Za-z0-9_.-]+)#|GH-|https?://[^/\s]+/(?<UrlOwner>[A-Za-z0-9_.-]+)/(?<UrlRepo>[A-Za-z0-9_.-]+)/(?:issues|pull)/|#)(?<Number>\d+)(?!\d)'
+
 function Get-WinGetGitHubPackagePath {
   <#
   .SYNOPSIS
@@ -1554,6 +1560,8 @@ function Select-WinGetGitHubIssueReference {
     writes each back the way the calling repository refers to it: '#number' for that repository itself
     and 'owner/repo#number' for any other. A bare number is not a reference, so ordinary text such as a
     version number never matches.
+    GitHub reads a closing keyword only when the reference follows it, so a caller that needs the issues
+    a text closes asks for the keyword form and a reference the text merely mentions stays out.
     https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/autolinked-references-and-urls#issues-and-pull-requests
   .PARAMETER Text
     The text to search, such as a pull request title or body
@@ -1561,6 +1569,8 @@ function Select-WinGetGitHubIssueReference {
     The owner of the repository the reference is written for; omit it to keep every repository name
   .PARAMETER RepoName
     The name of the repository the reference is written for; omit it to keep every repository name
+  .PARAMETER RequireClosingKeyword
+    Read only the references a documented closing keyword precedes
   .OUTPUTS
     System.String[]. One normalized reference per issue, for example '#12' or 'octo-org/octo-repo#100'.
   #>
@@ -1572,14 +1582,22 @@ function Select-WinGetGitHubIssueReference {
     [Parameter(HelpMessage = 'The owner of the repository the reference is written for')]
     [string]$RepoOwner,
     [Parameter(HelpMessage = 'The name of the repository the reference is written for')]
-    [string]$RepoName
+    [string]$RepoName,
+    [Parameter(HelpMessage = 'Read only the references a documented closing keyword precedes')]
+    [switch]$RequireClosingKeyword
   )
 
   # The documented forms are the '#number', 'GH-number', and 'owner/repo#number' shorthands, and the
   # issue or pull request URL, whose path carries the repository. The URL host is left open because a
   # GitHub Enterprise host serves the same paths under its own name.
   process {
-    [regex]::Matches($Text, '(?:(?<Owner>[A-Za-z0-9_.-]+)/(?<Repo>[A-Za-z0-9_.-]+)#|GH-|https?://[^/\s]+/(?<UrlOwner>[A-Za-z0-9_.-]+)/(?<UrlRepo>[A-Za-z0-9_.-]+)/(?:issues|pull)/|#)(?<Number>\d+)(?!\d)', [Text.RegularExpressions.RegexOptions]::IgnoreCase) | ForEach-Object {
+    $Pattern = $DumplingsWinGetGitHubIssueReferencePattern
+    if ($RequireClosingKeyword) {
+      $KeywordPattern = ($DumplingsWinGetGitHubIssueClosingKeywords | ForEach-Object -Process { [regex]::Escape($_) }) -join '|'
+      # The keyword may not end another word, so a reference the text only prefixes stays out.
+      $Pattern = "(?i)(?:^|[^\w-])(?:$KeywordPattern)\s*:?\s*$Pattern"
+    }
+    [regex]::Matches($Text, $Pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase) | ForEach-Object {
       $ReferenceOwner = $_.Groups['Owner'].Success ? $_.Groups['Owner'].Value : $_.Groups['UrlOwner'].Value
       $ReferenceRepo = $_.Groups['Repo'].Success ? $_.Groups['Repo'].Value : $_.Groups['UrlRepo'].Value
       $Number = $_.Groups['Number'].Value
@@ -1684,4 +1702,112 @@ function Get-WinGetGitHubIssueReferencePlace {
   ) ? [string[]]@('Body') : [string[]]@('Body', 'Title')
 }
 
-Export-ModuleMember -Function '*' -Variable 'DumplingsWinGetGitHubRepoDefaultOwner', 'DumplingsWinGetGitHubRepoDefaultName', 'DumplingsWinGetGitHubRepoDefaultBranch', 'DumplingsWinGetGitHubRepoDefaultRootPath', 'DumplingsWinGetGitHubIssueClosingKeywords'
+function Complete-WinGetGitHubMergedPullRequest {
+  <#
+  .SYNOPSIS
+    Complete a merged pull request whose merge left its work undone
+  .DESCRIPTION
+    GitHub closes an issue only from the text the merge writes onto the base branch, so a pull request
+    whose closing keyword the merge keeps nowhere leaves the issue open. GitHub also removes the head
+    branch of a merged pull request only when that branch lives in the repository that merged it, so the
+    branch of a fork survives its merge. Both are completed here: every open issue the pull request
+    closes is closed, and the head branch is removed from the fork that owns it.
+    A pull request that is not merged is left untouched. A reference that names another repository
+    closes the issue there, because the pull request names that issue explicitly.
+  .PARAMETER PullRequestNumber
+    Number of the merged pull request
+  .PARAMETER RepoOwner
+    Owner of the repository that merged the pull request
+  .PARAMETER RepoName
+    Name of the repository that merged the pull request
+  .PARAMETER HeadOwner
+    Owner of the fork whose branch may be removed. A branch in any other repository is kept.
+  .OUTPUTS
+    An object reporting whether the pull request was merged, the closed issue references, the removed
+    branch, and what was deliberately left alone.
+  #>
+  param (
+    [Parameter(Mandatory, HelpMessage = 'Number of the merged pull request')]
+    [ValidateRange(1, [int]::MaxValue)][int]$PullRequestNumber,
+    [Parameter(Mandatory, HelpMessage = 'Owner of the repository that merged the pull request')]
+    [ValidateNotNullOrWhiteSpace()][string]$RepoOwner,
+    [Parameter(Mandatory, HelpMessage = 'Name of the repository that merged the pull request')]
+    [ValidateNotNullOrWhiteSpace()][string]$RepoName,
+    [Parameter(HelpMessage = 'Owner of the fork whose branch may be removed')]
+    [string]$HeadOwner
+  )
+
+  $PullRequest = Get-WinGetGitHubPullRequest -PullRequestNumber $PullRequestNumber -RepoOwner $RepoOwner -RepoName $RepoName
+  $ClosedIssues = [System.Collections.Generic.List[string]]::new()
+  $Notes = [System.Collections.Generic.List[string]]::new()
+  $RemovedBranch = $null
+  if (-not ([bool]$PullRequest.PSObject.Properties['merged'] -and $PullRequest.merged)) {
+    return [pscustomobject]@{
+      PullRequestNumber = $PullRequestNumber
+      Merged            = $false
+      ClosedIssues      = [string[]]@()
+      RemovedBranch     = $null
+      Notes             = [string[]]@('The pull request is not merged.')
+    }
+  }
+
+  # The merge already took the pull request out of the queue, so nothing else revisits it.
+  @(Select-WinGetGitHubIssueReference -Text "$([string]$PullRequest.title)`n$([string]$PullRequest.body)" -RepoOwner $RepoOwner -RepoName $RepoName -RequireClosingKeyword | Select-Object -Unique) | ForEach-Object {
+    $IssueOwner = $RepoOwner
+    $IssueRepo = $RepoName
+    if ($_ -match '^(?<Owner>[^/#]+)/(?<Repo>[^#]+)#(?<Number>\d+)$') {
+      $IssueOwner = [string]$Matches['Owner']
+      $IssueRepo = [string]$Matches['Repo']
+      $IssueNumber = [int]$Matches['Number']
+    } else {
+      $IssueNumber = [int]$_.TrimStart('#')
+    }
+
+    try {
+      $Issue = Invoke-GitHubApi -Uri "https://api.github.com/repos/${IssueOwner}/${IssueRepo}/issues/${IssueNumber}"
+      # A pull request is an issue in the REST API, so a referenced pull request is not closed here.
+      if ($Issue.PSObject.Properties['pull_request'] -and $Issue.pull_request) {
+        $Notes.Add("${_} is a pull request, so it is left as it is.")
+        continue
+      }
+      if ([string]$Issue.state -cne 'open') { continue }
+      $null = Invoke-GitHubApi -Uri "https://api.github.com/repos/${IssueOwner}/${IssueRepo}/issues/${IssueNumber}" -Method Patch -Body @{ state = 'closed'; state_reason = 'completed' }
+      $ClosedIssues.Add($_)
+    } catch {
+      $Notes.Add("Failed to close ${IssueOwner}/${IssueRepo}#${IssueNumber}: ${_}")
+    }
+  }
+
+  # The branch is removed only from the fork the submission owns, and only while no open pull request
+  # still uses it as its head.
+  $Head = $PullRequest.PSObject.Properties['head'] ? $PullRequest.head : $null
+  $HeadRepository = $Head -and $Head.PSObject.Properties['repo'] ? $Head.repo : $null
+  $HeadRepositoryOwner = $HeadRepository -and $HeadRepository.PSObject.Properties['owner'] ? [string]$HeadRepository.owner.login : ''
+  $HeadRepositoryName = $HeadRepository -and $HeadRepository.PSObject.Properties['name'] ? [string]$HeadRepository.name : ''
+  $HeadBranch = $Head -and $Head.PSObject.Properties['ref'] ? [string]$Head.ref : ''
+  if (-not $HeadBranch -or -not $HeadRepositoryOwner -or -not $HeadRepositoryName) {
+    $Notes.Add('The merged pull request reports no head branch to remove.')
+  } elseif (-not $HeadOwner -or $HeadRepositoryOwner -ine $HeadOwner) {
+    $Notes.Add("The head branch ${HeadRepositoryOwner}:${HeadBranch} belongs to another repository, so it is kept.")
+  } elseif (@(Get-WinGetGitHubPullRequestForHead -HeadOwner $HeadRepositoryOwner -HeadBranch $HeadBranch -RepoOwner $RepoOwner -RepoName $RepoName -State open).Count -gt 0) {
+    $Notes.Add("An open pull request still uses the head branch ${HeadRepositoryOwner}:${HeadBranch}, so it is kept.")
+  } else {
+    try {
+      $null = Remove-WinGetGitHubBranch -Name $HeadBranch -RepoOwner $HeadRepositoryOwner -RepoName $HeadRepositoryName
+      $RemovedBranch = "${HeadRepositoryOwner}:${HeadBranch}"
+    } catch {
+      # A repository can remove the branch itself when it merges, and the branch is then already gone.
+      $Notes.Add("The head branch ${HeadRepositoryOwner}:${HeadBranch} could not be removed, and is already absent when the merge removed it: ${_}")
+    }
+  }
+
+  return [pscustomobject]@{
+    PullRequestNumber = $PullRequestNumber
+    Merged            = $true
+    ClosedIssues      = [string[]]$ClosedIssues.ToArray()
+    RemovedBranch     = $RemovedBranch
+    Notes             = [string[]]$Notes.ToArray()
+  }
+}
+
+Export-ModuleMember -Function '*' -Variable 'DumplingsWinGetGitHubRepoDefaultOwner', 'DumplingsWinGetGitHubRepoDefaultName', 'DumplingsWinGetGitHubRepoDefaultBranch', 'DumplingsWinGetGitHubRepoDefaultRootPath', 'DumplingsWinGetGitHubIssueClosingKeywords', 'DumplingsWinGetGitHubIssueReferencePattern'

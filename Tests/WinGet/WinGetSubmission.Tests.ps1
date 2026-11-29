@@ -810,6 +810,46 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     @($Script:SubmissionTask.Logs.Message | Where-Object -FilterScript { $_ -like 'Removing the replaced localization manifest*' }) | Should -BeNullOrEmpty
   }
 
+  It 'closes the issues and removes the fork branch a merged pull request left behind' {
+    Mock Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission {
+      @{ items = @([pscustomobject]@{ number = 43; pull_request = [pscustomobject]@{ merged_at = '2026-11-28T00:00:00Z' } }) }
+    } -ParameterFilter { $Query -like '*is:merged*' }
+    # The completion reads and writes GitHub inside the repository module, so its calls are mocked there.
+    Mock Get-WinGetGitHubPullRequest -ModuleName WinGetGitHubRepo {
+      [pscustomobject]@{
+        merged = $true
+        title  = 'New version: Vendor.Package version 2.0 (fixes #91)'
+        body   = 'Also closes octo/repo#34'
+        head   = [pscustomobject]@{ ref = 'candidate'; repo = [pscustomobject]@{ name = 'winget-pkgs'; owner = [pscustomobject]@{ login = 'DumplingsBot' } } }
+      }
+    }
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo { [pscustomobject]@{ state = 'open' } }
+    Mock Get-WinGetGitHubPullRequestForHead -ModuleName WinGetGitHubRepo { @() }
+    Mock Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo {}
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    $Closed = @($Script:SubmissionTask.Logs.Message | Where-Object -FilterScript { $_ -like 'Closed the issues merged pull request #43 named:*' })
+    $Closed | Should -HaveCount 1
+    $Closed[0] | Should -BeLike '*#91*'
+    $Closed[0] | Should -BeLike '*octo/repo#34*'
+    @($Script:SubmissionTask.Logs.Message | Where-Object -FilterScript { $_ -like 'Removed the branch DumplingsBot:candidate that merged pull request #43 left behind' }) | Should -HaveCount 1
+    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 4 -Exactly
+  }
+
+  It 'leaves the merged pull requests alone in dry mode' {
+    $Global:DumplingsPreference.Dry = $true
+    Mock Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission {
+      @{ items = @([pscustomobject]@{ number = 43; pull_request = [pscustomobject]@{ merged_at = '2026-11-28T00:00:00Z' } }) }
+    } -ParameterFilter { $Query -like '*is:merged*' }
+    Mock Complete-WinGetGitHubMergedPullRequest -ModuleName WinGetSubmission { throw 'Dry mode must not complete a merged pull request.' }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke Complete-WinGetGitHubMergedPullRequest -ModuleName WinGetSubmission -Times 0 -Exactly
+    $Script:SubmissionTask.Logs.Message | Should -Contain 'Skip completing merged pull requests in dry mode'
+  }
+
   AfterAll {
     if ($Script:SavedPreference) { $Global:DumplingsPreference = $Script:SavedPreference.Value }
     else { Remove-Variable -Name DumplingsPreference -Scope Global -ErrorAction Ignore }
