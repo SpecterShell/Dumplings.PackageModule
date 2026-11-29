@@ -661,13 +661,16 @@ function Send-WinGetManifest {
     }
     # Read the manifests
     $PublishedManifest = $null
+    # The raw bundle states the comments of the documents, which the manifest model does not carry.
+    $ReferenceContent = $null
     if (-not $PackageIsMissing) {
       if ($HasLocalRepo) {
         $Task.Log("Reading existing manifests from local repo at $LocalRepoPath", 'Verbose')
-        $PublishedManifest = Read-WinGetLocalManifests -PackageIdentifier $RefPackageIdentifier -PackageVersion $PublishedPackageVersion -RootPath $LocalRepoPath | ConvertFrom-WinGetManifestYaml
+        $ReferenceContent = Read-WinGetLocalManifests -PackageIdentifier $RefPackageIdentifier -PackageVersion $PublishedPackageVersion -RootPath $LocalRepoPath
       } else {
-        $PublishedManifest = Read-WinGetGitHubManifests -PackageIdentifier $RefPackageIdentifier -PackageVersion $PublishedPackageVersion -RepoOwner $Reference.RepoOwner -RepoName $Reference.RepoName -RepoBranch $ReferenceRevision -RootPath $RootPath | ConvertFrom-WinGetManifestYaml
+        $ReferenceContent = Read-WinGetGitHubManifests -PackageIdentifier $RefPackageIdentifier -PackageVersion $PublishedPackageVersion -RepoOwner $Reference.RepoOwner -RepoName $Reference.RepoName -RepoBranch $ReferenceRevision -RootPath $RootPath
       }
+      $PublishedManifest = $ReferenceContent | ConvertFrom-WinGetManifestYaml
     }
     $RefManifest = $PendingReference ? $PendingReference.Manifest : $PublishedManifest
     # Update the manifests
@@ -678,6 +681,12 @@ function Send-WinGetManifest {
     if ($Task.PSObject.Properties['InstallerFileEvidence']) { $TrackingArguments.InstallerFileEvidence = $Task.InstallerFileEvidence }
     $NewManifest = Update-WinGetManifest -Manifest $RefManifest -NewPackageIdentifier $NewPackageIdentifier -PackageVersion $NewPackageVersion -InstallerEntries $Task.CurrentState.Installer -LocaleEntries $Task.CurrentState.Locale -InstallerFiles $Task.InstallerFiles @TrackingArguments -ReplaceInstallers:$Task.Config['WinGetReplaceMode'] -SkipInstallerAnalysis:$SkipInstallerAnalysis -Logger $Task.Log
     $NewManifests = $NewManifest | ConvertTo-WinGetManifestYaml
+    # A document can explain a field the package deliberately does not state, such as the reason a
+    # ReleaseNotesUrl is missing. A comment is not data, so the generated documents cannot state it,
+    # and replacing the reference documents without it deletes the explanation.
+    if ($ReferenceContent -and -not $PendingReference) {
+      $NewManifests = Copy-WinGetManifestNote -Reference $ReferenceContent -Content $NewManifests
+    }
     #endregion
 
     #region Resolve replaced localizations
