@@ -1765,14 +1765,15 @@ function Complete-WinGetGitHubMergedPullRequest {
 
     try {
       $Issue = Invoke-GitHubApi -Uri "https://api.github.com/repos/${IssueOwner}/${IssueRepo}/issues/${IssueNumber}"
-      # A pull request is an issue in the REST API, so a referenced pull request is not closed here.
+      # A pull request is an issue in the REST API, so a referenced pull request is not closed here, and
+      # an issue that is already closed needs nothing. Neither branch may leave through 'continue',
+      # because that would leave this pipeline and the caller with it.
       if ($Issue.PSObject.Properties['pull_request'] -and $Issue.pull_request) {
         $Notes.Add("${_} is a pull request, so it is left as it is.")
-        continue
+      } elseif ([string]$Issue.state -ceq 'open') {
+        $null = Invoke-GitHubApi -Uri "https://api.github.com/repos/${IssueOwner}/${IssueRepo}/issues/${IssueNumber}" -Method Patch -Body @{ state = 'closed'; state_reason = 'completed' }
+        $ClosedIssues.Add($_)
       }
-      if ([string]$Issue.state -cne 'open') { continue }
-      $null = Invoke-GitHubApi -Uri "https://api.github.com/repos/${IssueOwner}/${IssueRepo}/issues/${IssueNumber}" -Method Patch -Body @{ state = 'closed'; state_reason = 'completed' }
-      $ClosedIssues.Add($_)
     } catch {
       $Notes.Add("Failed to close ${IssueOwner}/${IssueRepo}#${IssueNumber}: ${_}")
     }
@@ -1792,12 +1793,22 @@ function Complete-WinGetGitHubMergedPullRequest {
   } elseif (@(Get-WinGetGitHubPullRequestForHead -HeadOwner $HeadRepositoryOwner -HeadBranch $HeadBranch -RepoOwner $RepoOwner -RepoName $RepoName -State open).Count -gt 0) {
     $Notes.Add("An open pull request still uses the head branch ${HeadRepositoryOwner}:${HeadBranch}, so it is kept.")
   } else {
+    # A merge can remove the branch itself when the repository that merges owns it, so the branch is
+    # read first and a branch that is gone needs no request that is bound to fail.
+    $BranchExists = $false
     try {
-      $null = Remove-WinGetGitHubBranch -Name $HeadBranch -RepoOwner $HeadRepositoryOwner -RepoName $HeadRepositoryName
-      $RemovedBranch = "${HeadRepositoryOwner}:${HeadBranch}"
+      $null = Get-WinGetGitHubBranch -RepoOwner $HeadRepositoryOwner -RepoName $HeadRepositoryName -RepoBranch $HeadBranch
+      $BranchExists = $true
     } catch {
-      # A repository can remove the branch itself when it merges, and the branch is then already gone.
-      $Notes.Add("The head branch ${HeadRepositoryOwner}:${HeadBranch} could not be removed, and is already absent when the merge removed it: ${_}")
+      $Notes.Add("The head branch ${HeadRepositoryOwner}:${HeadBranch} is already absent.")
+    }
+    if ($BranchExists) {
+      try {
+        $null = Remove-WinGetGitHubBranch -Name $HeadBranch -RepoOwner $HeadRepositoryOwner -RepoName $HeadRepositoryName
+        $RemovedBranch = "${HeadRepositoryOwner}:${HeadBranch}"
+      } catch {
+        $Notes.Add("The head branch ${HeadRepositoryOwner}:${HeadBranch} could not be removed: ${_}")
+      }
     }
   }
 

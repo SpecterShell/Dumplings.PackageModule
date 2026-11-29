@@ -876,6 +876,7 @@ Describe 'Complete-WinGetGitHubMergedPullRequest' -Tag Unit {
       return [pscustomobject]@{ number = [int]$Matches['Number']; state = $Script:IssueStates[[int]$Matches['Number']] }
     }
     Mock Get-WinGetGitHubPullRequestForHead -ModuleName WinGetGitHubRepo { @() }
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo { [pscustomobject]@{ object = [pscustomobject]@{ sha = 'a' * 40 } } }
     Mock Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo {}
   }
 
@@ -937,12 +938,25 @@ Describe 'Complete-WinGetGitHubMergedPullRequest' -Tag Unit {
   }
 
   It 'reports a branch it could not remove instead of failing' {
-    Mock Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo { throw 'Reference does not exist' }
+    Mock Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo { throw 'The reference is protected' }
+
+    $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
+
+    $Result.RemovedBranch | Should -BeNullOrEmpty
+    ($Result.Notes -join ' ') | Should -BeLike '*could not be removed*'
+    ($Result.ClosedIssues -join ',') | Should -Be '#12'
+  }
+
+  It 'does not ask to remove a branch the repository no longer holds' {
+    # A merge removes the branch itself when the merging repository owns it, so a branch that is gone is
+    # reported without a request that is bound to fail.
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo { throw 'Not Found' }
 
     $Result = Complete-WinGetGitHubMergedPullRequest -PullRequestNumber 5 -RepoOwner Example -RepoName repo -HeadOwner ForkOwner
 
     $Result.RemovedBranch | Should -BeNullOrEmpty
     ($Result.Notes -join ' ') | Should -BeLike '*already absent*'
+    Should -Invoke Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 0 -Exactly
     ($Result.ClosedIssues -join ',') | Should -Be '#12'
   }
 

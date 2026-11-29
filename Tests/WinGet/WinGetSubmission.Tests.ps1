@@ -825,6 +825,7 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     }
     Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo { [pscustomobject]@{ state = 'open' } }
     Mock Get-WinGetGitHubPullRequestForHead -ModuleName WinGetGitHubRepo { @() }
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo { [pscustomobject]@{ object = [pscustomobject]@{ sha = 'a' * 40 } } }
     Mock Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo {}
 
     Send-WinGetManifest -Task $Script:SubmissionTask
@@ -834,7 +835,10 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     $Closed[0] | Should -BeLike '*#91*'
     $Closed[0] | Should -BeLike '*octo/repo#34*'
     @($Script:SubmissionTask.Logs.Message | Where-Object -FilterScript { $_ -like 'Removed the branch DumplingsBot:candidate that merged pull request #43 left behind' }) | Should -HaveCount 1
-    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 4 -Exactly
+    # One request closes each issue, and the branch is read once before it is removed.
+    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 2 -Exactly -ParameterFilter { $Method -eq 'Patch' }
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 1 -Exactly -ParameterFilter { $RepoBranch -eq 'candidate' }
+    Should -Invoke Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 1 -Exactly -ParameterFilter { $Name -eq 'candidate' -and $RepoOwner -eq 'DumplingsBot' }
   }
 
   It 'leaves the merged pull requests alone in dry mode' {
