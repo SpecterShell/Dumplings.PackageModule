@@ -95,6 +95,17 @@ Describe 'Copy-WinGetManifestNote' -Tag Unit {
       ) -join "`n")
   }
 
+  It 'leaves a field the content already records as a comment alone' {
+    # A field whose URL fails validation is written as a comment by the submission, so the reference
+    # block it came from would otherwise be inserted a second time.
+    $Reference = @($Header + '' + '# The help centre blocks automated requests.' + '# ReleaseNotesUrl: https://example.test/hc/articles/1' + 'ReleaseNotesUrl: https://example.test/hc/articles/1' + $Identity + $Tail) -join "`n"
+    $Content = @($Header + '' + '# support.example.test does not answer automated requests, so this URL is commented out.' + '# ReleaseNotesUrl: https://example.test/hc/articles/1' + $Identity + $Tail) -join "`n"
+
+    $Result = Copy-WinGetManifestNote -Reference $Reference -Content $Content
+
+    [regex]::Matches($Result, '(?m)^#[ \t]*ReleaseNotesUrl:').Count | Should -Be 1
+    $Result | Should -BeExactly $Content
+  }
   It 'treats a block the content states with other line endings as already stated' {
     $Reference = @($Header + '' + $Identity + $Tail) -join "`n"
     $Content = @($Header + '' + $Identity + $Tail) -join "`r`n"
@@ -227,5 +238,189 @@ Describe 'Find-WinGetManifestFieldLine' -Tag Unit {
       Find-WinGetManifestFieldLine -Lines $Lines -Field 'ManifestType' | Should -BeNullOrEmpty
       (Find-WinGetManifestFieldLine -Lines $Lines).Name | Should -BeExactly 'Installers'
     }
+  }
+}
+
+Describe 'Set-WinGetManifestUrlComment' -Tag Unit {
+  BeforeAll {
+    $Script:Header = @(
+      '# Created with YamlCreate.ps1 Dumplings Mod'
+      '# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json'
+    )
+    # A locale document states the pages a reader follows, and the help-centre paths among them are the
+    # ones a scanner is refused.
+    $Script:Identity = @(
+      'PackageIdentifier: Example.Package'
+      'PackageVersion: 2.0.0'
+      'PackageLocale: en-US'
+      'Publisher: Example'
+    )
+    $Script:Tail = @('ManifestType: defaultLocale', 'ManifestVersion: 1.28.0')
+
+    function New-TestLocaleDocument {
+      param ([string[]]$Field)
+      return (@($Script:Header + '' + $Script:Identity + $Field + $Script:Tail) -join "`n")
+    }
+  }
+
+  BeforeEach {
+    # The answers and the requests are shared with the mock through the global scope, because a mock
+    # runs inside the module that owns the call.
+    $Global:TestAnswered = @{}
+    $Global:TestRequested = [System.Collections.Generic.List[string]]::new()
+    # Every probe is answered by the suite, so no test reaches the network. A refusal carries the
+    # status code a help centre reports.
+    Mock Invoke-WebRequest -ModuleName WinGetManifestSerialization {
+      $Global:TestRequested.Add([string]$Uri)
+      $Status = $Global:TestAnswered.ContainsKey([string]$Uri) ? $Global:TestAnswered[[string]$Uri] : 200
+      if ($Status -eq 200) { return [pscustomobject]@{ StatusCode = 200; Content = '' } }
+      $Exception = [System.Exception]::new("HTTP ${Status}")
+      $Exception | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = $Status }) -Force
+      throw $Exception
+    }
+  }
+
+  It 'keeps a field whose page answers automated requests' {
+    $Document = New-TestLocaleDocument -Field @('PublisherSupportUrl: https://www.example.test/', 'PackageUrl: https://www.example.test/download')
+
+    $Result = Set-WinGetManifestUrlComment -Content $Document
+
+    $Result | Should -BeExactly $Document
+    $Global:TestRequested.Count | Should -Be 0
+  }
+
+  It 'keeps a help-centre link the scanner reaches' {
+    $Uri = 'https://help.example.test/hc/articles/answered'
+    $Global:TestAnswered[$Uri] = 200
+    $Document = New-TestLocaleDocument -Field @("ReleaseNotesUrl: $Uri")
+
+    $Result = Set-WinGetManifestUrlComment -Content $Document
+
+    $Result | Should -Match "(?m)^ReleaseNotesUrl: $([regex]::Escape($Uri))$"
+    $Result | Should -Not -Match '# ReleaseNotesUrl'
+  }
+
+  It 'writes a help-centre link the scanner is refused as a comment' {
+    $Uri = 'https://help.example.test/hc/articles/refused'
+    $Global:TestAnswered[$Uri] = 403
+    $Document = New-TestLocaleDocument -Field @("ReleaseNotesUrl: $Uri", 'PackageUrl: https://www.example.test/download')
+
+    $Result = Set-WinGetManifestUrlComment -Content $Document
+
+    $Result | Should -Not -Match '(?m)^ReleaseNotesUrl:'
+    $Result | Should -Match "(?m)^# help\.example\.test does not answer automated requests, so this URL is commented out\.`n# ReleaseNotesUrl: $([regex]::Escape($Uri))$"
+    # The field that is not on a help centre keeps its value.
+    $Result | Should -Match '(?m)^PackageUrl: https://www\.example\.test/download$'
+  }
+
+  It 'treats a refused help centre as unverifiable when the response carries no status' {
+    Mock Invoke-WebRequest -ModuleName WinGetManifestSerialization { throw 'The request was aborted' }
+    $Document = New-TestLocaleDocument -Field @('ReleaseNotesUrl: https://help.example.test/hc/articles/aborted')
+
+    $Result = Set-WinGetManifestUrlComment -Content $Document
+
+    $Result | Should -Not -Match '(?m)^ReleaseNotesUrl:'
+    $Result | Should -Match '(?m)^# ReleaseNotesUrl: https://help\.example\.test/hc/articles/aborted$'
+  }
+
+  It 'writes a documentation set as a comment with every line it holds' {
+    $Uri = 'https://help.example.test/hc/categories/refused'
+    $Global:TestAnswered[$Uri] = 403
+    $Document = New-TestLocaleDocument -Field @('Documentations:', '- DocumentLabel: Example 2', "  DocumentUrl: $Uri")
+
+    $Result = Set-WinGetManifestUrlComment -Content $Document
+
+    $Result | Should -Not -Match '(?m)^Documentations:'
+    $Result | Should -Match "(?m)^# help\.example\.test does not answer automated requests, so this block is commented out\.`n# Documentations:`n# - DocumentLabel: Example 2`n#   DocumentUrl: $([regex]::Escape($Uri))$"
+  }
+
+  It 'keeps a documentation set whose pages answer automated requests' {
+    $Uri = 'https://help.example.test/hc/categories/answered'
+    $Global:TestAnswered[$Uri] = 200
+    $Document = New-TestLocaleDocument -Field @('Documentations:', '- DocumentLabel: Example 2', "  DocumentUrl: $Uri")
+
+    Set-WinGetManifestUrlComment -Content $Document | Should -BeExactly $Document
+  }
+
+  It 'never touches an installer document' {
+    $Document = @(
+      '# Created with YamlCreate.ps1 Dumplings Mod'
+      'PackageIdentifier: Example.Package'
+      'PackageVersion: 2.0.0'
+      'Installers:'
+      '- Architecture: x64'
+      '  InstallerUrl: https://help.example.test/hc/articles/installer'
+      'ManifestType: installer'
+      'ManifestVersion: 1.28.0'
+    ) -join "`n"
+
+    Set-WinGetManifestUrlComment -Content $Document | Should -BeExactly $Document
+    $Global:TestRequested.Count | Should -Be 0
+  }
+
+  It 'asks a repeated URL once per run' {
+    $Uri = 'https://help.example.test/hc/articles/repeated'
+    $Global:TestAnswered[$Uri] = 403
+    $Document = New-TestLocaleDocument -Field @("ReleaseNotesUrl: $Uri", "PurchaseUrl: $Uri")
+
+    $null = Set-WinGetManifestUrlComment -Content $Document
+
+    $Global:TestRequested.Count | Should -Be 1
+  }
+
+  It 'processes every locale of a bundle and keeps the bundle shape' {
+    $Uri = 'https://help.example.test/hc/articles/bundle'
+    $Global:TestAnswered[$Uri] = 403
+    $Version = @(
+      'PackageIdentifier: Example.Package'
+      'PackageVersion: 2.0.0'
+      'DefaultLocale: en-US'
+      'ManifestType: version'
+      'ManifestVersion: 1.28.0'
+    ) -join "`n"
+    # Every locale the BlueStacks 4 manifests publish is in the bundle, so the rewrite is exercised
+    # across the whole set instead of a sample, and the URL every locale repeats still has to be asked
+    # only once.
+    $LocaleName = @(
+      'ar'
+      'de'
+      'en-US'
+      'es'
+      'fr-FR'
+      'id'
+      'it'
+      'ja'
+      'ko'
+      'pl'
+      'pt-BR'
+      'ru'
+      'th'
+      'tr'
+      'vi'
+      'zh-TW'
+    )
+    $Locale = [ordered]@{}
+    $LocaleName | ForEach-Object { $Locale[$_] = New-TestLocaleDocument -Field @("ReleaseNotesUrl: $Uri") }
+    $Bundle = [ordered]@{
+      Version   = $Version
+      Installer = $null
+      Locale    = $Locale
+    }
+
+    $Result = Set-WinGetManifestUrlComment -Content $Bundle
+
+    @($Result.Keys) | Should -Be @('Version', 'Installer', 'Locale')
+    @($Result['Locale'].Keys) | Should -Be $LocaleName
+    $Global:TestRequested.Count | Should -Be 1
+    $Result['Version'] | Should -BeExactly $Version
+    $Result['Installer'] | Should -BeNullOrEmpty
+    $Result['Locale'].Keys | ForEach-Object {
+      $Result['Locale'][$_] | Should -Not -Match '(?m)^ReleaseNotesUrl:'
+      $Result['Locale'][$_] | Should -Match "(?m)^# ReleaseNotesUrl: $([regex]::Escape($Uri))$"
+    }
+  }
+
+  It 'rejects content that is neither a document nor a bundle' {
+    { Set-WinGetManifestUrlComment -Content 42 } | Should -Throw '*neither a document nor a bundle*'
   }
 }

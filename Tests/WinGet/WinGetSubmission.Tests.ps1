@@ -841,6 +841,15 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     Should -Invoke Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 1 -Exactly -ParameterFilter { $Name -eq 'candidate' -and $RepoOwner -eq 'DumplingsBot' }
   }
 
+  It 'keeps a help-centre link as a comment instead of failing URL validation' {
+    # The generated bundle is handed to the step that writes a help-centre link as a comment, so the
+    # submission never uploads a URL its validation rejects and never loses the link either.
+    Mock Set-WinGetManifestUrlComment -ModuleName WinGetSubmission { @{ Version = 'candidate manifest'; Locale = @{} } }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke Set-WinGetManifestUrlComment -ModuleName WinGetSubmission -Times 1 -Exactly
+  }
   It 'leaves the merged pull requests alone in dry mode' {
     $Global:DumplingsPreference.Dry = $true
     Mock Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission {

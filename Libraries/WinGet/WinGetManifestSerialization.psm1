@@ -16,6 +16,9 @@ $Script:WinGetBooleanFields = @(
 )
 $Script:WinGetDocumentIdentityFields = @('PackageIdentifier', 'PackageVersion', 'ManifestType', 'ManifestVersion')
 
+# The answer of every URL already tested in this run, so a bundle that repeats a host is asked once.
+$Script:WinGetManifestUrlDenied = @{}
+
 function ConvertTo-WinGetManifestScalarType {
   <#
   .SYNOPSIS
@@ -618,6 +621,9 @@ function Copy-WinGetManifestNote {
       # The comparison ignores line endings, because a published document is read with the endings it
       # was stored with while a generated document states its own.
       if (($Content -replace "`r`n", "`n").Contains($Block.Text)) { continue }
+      # A document that already records this field as a comment needs no second one, which is what a
+      # field whose URL fails validation looks like once it has been commented out.
+      if ($Block.Anchor -and (($Content -replace "`r`n", "`n") -match "(?m)^#[ \t]*$([regex]::Escape($Block.Anchor)):")) { continue }
 
       $AnchorLine = $Block.Anchor ? (Find-WinGetManifestFieldLine -Lines $Lines -Field $Block.Anchor) : $null
       if (-not $AnchorLine) { $AnchorLine = Find-WinGetManifestFieldLine -Lines $Lines -Field 'ManifestType' }
@@ -658,4 +664,170 @@ function Copy-WinGetManifestNote {
   }
   return $Result
 }
-Export-ModuleMember -Function ConvertTo-WinGetManifestScalarType, ConvertFrom-WinGetManifestDocumentContent, Get-WinGetManifestDocumentSet, Assert-WinGetManifestDocumentSet, ConvertTo-WinGetManifestModelFromDocumentSet, Read-WinGetManifest, ConvertFrom-WinGetManifestYaml, Format-WinGetManifest, ConvertTo-WinGetManifestDocumentSet, ConvertTo-WinGetManifestYaml, Copy-WinGetManifestNote
+function Test-WinGetManifestUrlDenied {
+  <#
+  .SYNOPSIS
+    Test whether a URL answers automated requests with a refusal
+  .DESCRIPTION
+    A publisher that hosts its help centre on a platform which blocks automated clients answers the
+    scanner winget-pkgs runs its URL validation with, so a link into that help centre fails validation
+    while the page is fine for a person. Only a help-centre path is considered: the publisher's own
+    pages answer automated clients, and a field whose URL validates must keep its value.
+  .PARAMETER Uri
+    The URL to test
+  .PARAMETER TimeoutSeconds
+    Operation timeout of the test request
+  .OUTPUTS
+    System.Boolean. True when the help centre refuses the request or the request cannot complete.
+  #>
+  [OutputType([bool])]
+  param (
+    [Parameter(Position = 0, Mandatory, HelpMessage = 'The URL to test')]
+    [AllowEmptyString()]
+    [string]$Uri,
+    [ValidateRange(1, 600)][int]$TimeoutSeconds = 15
+  )
+
+  if ([string]::IsNullOrWhiteSpace($Uri)) { return $false }
+  if ($Script:WinGetManifestUrlDenied.ContainsKey($Uri)) { return $Script:WinGetManifestUrlDenied[$Uri] }
+
+  $Denied = $false
+  $ParsedUri = $null
+  if ([uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$ParsedUri) -and $ParsedUri.AbsolutePath -match '^/hc/') {
+    try {
+      $null = Invoke-WebRequest -Uri $Uri -UserAgent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -OperationTimeoutSeconds $TimeoutSeconds -MaximumRedirection 5 -ErrorAction Stop
+    } catch {
+      $Status = 0
+      $Response = $_.Exception.PSObject.Properties['Response'] ? $_.Exception.Response : $null
+      if ($Response -and $Response.PSObject.Properties['StatusCode'] -and $null -ne $Response.StatusCode) {
+        $Status = [int]$Response.StatusCode
+      }
+      # A help centre reports a refusal as 401 or 403, and a request that cannot complete is equally
+      # unverifiable, while any other status is a real answer the validator reports for itself.
+      $Denied = $Status -in @(0, 401, 403)
+    }
+  }
+
+  $Script:WinGetManifestUrlDenied[$Uri] = $Denied
+  return $Denied
+}
+
+function Set-WinGetManifestUrlComment {
+  <#
+  .SYNOPSIS
+    Keep a link the publisher's help centre serves as a comment
+  .DESCRIPTION
+    A locale document states the pages a person follows, and one of them can sit on a help centre
+    that refuses automated requests, which fails winget-pkgs URL validation. Dropping the field loses
+    the only statement of where the notes or the documentation live, so the field is written as a
+    comment with the reason instead: the manifest keeps the link for a reader and states no URL that
+    validation rejects.
+    The installer document is never touched, because its URLs are the package itself.
+  .PARAMETER Content
+    Raw content of a document, or the raw multi-file bundle that ConvertTo-WinGetManifestYaml produces
+  .PARAMETER TimeoutSeconds
+    Operation timeout of each test request
+  .OUTPUTS
+    Raw content of the same shape as the content.
+  #>
+  [OutputType([string], [System.Collections.IDictionary])]
+  param (
+    [Parameter(Mandatory, Position = 0)][AllowNull()]$Content,
+    [ValidateRange(1, 600)][int]$TimeoutSeconds = 15
+  )
+
+  if ($null -eq $Content) { return $Content }
+  if ($Content -is [string]) {
+    return (Set-WinGetManifestDocumentUrlComment -Content $Content -TimeoutSeconds $TimeoutSeconds)
+  }
+  if ($Content -isnot [System.Collections.IDictionary]) {
+    throw 'The manifest content is neither a document nor a bundle'
+  }
+
+  $Result = [ordered]@{}
+  # A loop statement rather than a pipeline, because 'continue' inside a pipeline scriptblock leaves the
+  # calling scope instead of moving to the next key.
+  foreach ($Key in $Content.Keys) {
+    $Value = $Content[$Key]
+    if ($Key -ceq 'Locale' -and $Value -is [System.Collections.IDictionary]) {
+      $Locales = [ordered]@{}
+      foreach ($Name in $Value.Keys) {
+        $Locales[$Name] = Set-WinGetManifestDocumentUrlComment -Content ([string]$Value[$Name]) -TimeoutSeconds $TimeoutSeconds
+      }
+      $Result[$Key] = $Locales
+      continue
+    }
+    $Result[$Key] = $Value
+  }
+  return $Result
+}
+
+function Set-WinGetManifestDocumentUrlComment {
+  <#
+  .SYNOPSIS
+    Write the help-centre links of one locale document as comments
+  .PARAMETER Content
+    Raw content of one documented manifest
+  .PARAMETER TimeoutSeconds
+    Operation timeout of each test request
+  #>
+  [OutputType([string])]
+  param (
+    [Parameter(Mandatory)][AllowEmptyString()][string]$Content,
+    [ValidateRange(1, 600)][int]$TimeoutSeconds = 15
+  )
+
+  if ([string]::IsNullOrWhiteSpace($Content)) { return $Content }
+  # Only a locale document states the links a reader follows.
+  if ($Content -notmatch '(?m)^ManifestType:\s*(?:locale|defaultLocale)\s*$') { return $Content }
+
+  $Lines = [System.Collections.Generic.List[string]]::new([string[]]($Content -split '\r?\n'))
+  # The lines are rewritten back to front so an insertion never moves the index of a line that is
+  # still to be read.
+  for ($Index = $Lines.Count - 1; $Index -ge 0; $Index--) {
+    $FieldMatch = [regex]::Match($Lines[$Index], '^(?<Field>[A-Za-z][A-Za-z0-9]*):(?:\s*(?<Value>\S.*))?$')
+    if (-not $FieldMatch.Success) { continue }
+    $Field = $FieldMatch.Groups['Field'].Value
+
+    if ($Field -ceq 'Documentations') {
+      # A document set is written one entry per line below the field, so the block runs until the
+      # next line that starts a field of its own.
+      $BlockEnd = $Index
+      for ($Next = $Index + 1; $Next -lt $Lines.Count; $Next++) {
+        if ($Lines[$Next] -match '^-' -or $Lines[$Next] -match '^\s') {
+          $BlockEnd = $Next
+          continue
+        }
+        break
+      }
+      $Block = @($Lines[$Index..$BlockEnd])
+      $BlockedUrl = @(
+        $Block | ForEach-Object -Process {
+          $UrlMatch = [regex]::Match($_, '^\s*-?\s*DocumentUrl:\s*(?<Value>\S.*)$')
+          if ($UrlMatch.Success -and (Test-WinGetManifestUrlDenied -Uri $UrlMatch.Groups['Value'].Value.Trim() -TimeoutSeconds $TimeoutSeconds)) { $UrlMatch.Groups['Value'].Value.Trim() }
+        }
+      )
+      if ($BlockedUrl.Count -gt 0) {
+        $Lines.RemoveRange($Index, $Block.Count)
+        $Insert = [System.Collections.Generic.List[string]]::new()
+        $Insert.Add(("# {0} does not answer automated requests, so this block is commented out." -f ([uri]$BlockedUrl[0]).Host))
+        $Block | ForEach-Object -Process { $Insert.Add(("# " + $_).TrimEnd()) }
+        $Lines.InsertRange($Index, $Insert)
+      }
+      continue
+    }
+
+    if (
+      # The fields whose value is a page a reader follows. A help centre that refuses automated requests
+      # makes one of them fail winget-pkgs URL validation, so the value is written as a comment instead.
+      # An installer URL is the package itself and is never considered.
+      @('PackageUrl', 'PublisherUrl', 'PublisherSupportUrl', 'PrivacyUrl', 'LicenseUrl', 'CopyrightUrl', 'ReleaseNotesUrl', 'PurchaseUrl') -cnotcontains $Field) { continue }
+    $Value = $FieldMatch.Groups['Value'].Success ? $FieldMatch.Groups['Value'].Value.Trim() : ''
+    if (-not (Test-WinGetManifestUrlDenied -Uri $Value -TimeoutSeconds $TimeoutSeconds)) { continue }
+    $Note = "# $(([uri]$Value).Host) does not answer automated requests, so this URL is commented out."
+    $Lines[$Index] = "# $Field`: $Value"
+    $Lines.Insert($Index, $Note)
+  }
+  return ($Lines -join ($Content.Contains("`r`n") ? "`r`n" : "`n"))
+}
+Export-ModuleMember -Function ConvertTo-WinGetManifestScalarType, ConvertFrom-WinGetManifestDocumentContent, Get-WinGetManifestDocumentSet, Assert-WinGetManifestDocumentSet, ConvertTo-WinGetManifestModelFromDocumentSet, Read-WinGetManifest, ConvertFrom-WinGetManifestYaml, Format-WinGetManifest, ConvertTo-WinGetManifestDocumentSet, ConvertTo-WinGetManifestYaml, Copy-WinGetManifestNote, Test-WinGetManifestUrlDenied, Set-WinGetManifestUrlComment
