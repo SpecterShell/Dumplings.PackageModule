@@ -320,6 +320,155 @@ function Test-WinGetInstallerTypeCompatibility {
   return (Get-WinGetInstallerTypeGroup -InstallerType $DeclaredInstallerType) -ceq (Get-WinGetInstallerTypeGroup -InstallerType $DetectedInstallerType)
 }
 
+function Get-WinGetDeclaredArchitectureCompatibility {
+  <#
+  .SYNOPSIS
+    Check whether parsed installer architecture evidence is compatible with the manifest-declared architecture.
+  .DESCRIPTION
+    Evaluates only parser-proven architecture sets and leaves neutral or
+    indeterminate entries unchanged so ambiguous installers never block updates:
+    - Concrete SupportedArchitectures from known parsers (electron-builder NSIS
+      compiled app payloads, MSI/WiX Summary Template and LaunchConditions, and
+      Inno Setup ArchitecturesAllowed / required 64-bit checks).
+    - Exact ProcessorArchitecture for direct single-package MSIX/AppX files
+      (bundles remain indeterminate because Get-MSIXInfo exposes only one manifest).
+    - Physical outer PE machine architecture (BundleArchitecture) for Burn
+      bundles, avoiding heuristic XML marker narrowing.
+    - Explicit parser architecture-mismatch diagnostics with Kind = Mismatch and
+      Architecture in AffectedFields (for example NSIS.ElectronBuilder.ArchitectureMismatch).
+  .PARAMETER DeclaredArchitecture
+    The architecture authored in the effective WinGet installer entry.
+  .PARAMETER EffectiveInstallerType
+    The effective WinGet installer type (or NestedInstallerType for ZIP entries).
+  .PARAMETER ParserInfo
+    The parser output envelope returned by Get-WinGetKnownInstallerManifestInfo.
+  .OUTPUTS
+    A compatibility record with Status ('Compatible', 'Incompatible', or
+    'Indeterminate'), DeclaredArchitecture, SupportedArchitectures, and Message.
+  #>
+  [OutputType([pscustomobject])]
+  param (
+    [AllowNull()][AllowEmptyString()]
+    [string]$DeclaredArchitecture,
+
+    [Parameter(Mandatory)]
+    [string]$EffectiveInstallerType,
+
+    [Parameter(Mandatory)]
+    [psobject]$ParserInfo
+  )
+
+  $ConcreteArchitectures = @('x86', 'x64', 'arm', 'arm64')
+  $NormalizedDeclared = [string]::IsNullOrWhiteSpace($DeclaredArchitecture) ? '' : $DeclaredArchitecture.Trim().ToLowerInvariant()
+  if ($NormalizedDeclared -cnotin $ConcreteArchitectures) {
+    return [pscustomobject]@{
+      Status                 = 'Indeterminate'
+      DeclaredArchitecture   = $DeclaredArchitecture
+      SupportedArchitectures = [string[]]@()
+      Message                = $null
+    }
+  }
+
+  $ReadProperty = {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [Collections.IDictionary]) {
+      return $Object.Contains($Name) ? $Object[$Name] : $null
+    }
+    $Property = $Object.PSObject.Properties[$Name]
+    return $null -eq $Property ? $null : $Property.Value
+  }
+
+  $PrimaryInfo = @(& $ReadProperty $ParserInfo 'InputObject') | Where-Object { $null -ne $_ } | Select-Object -First 1
+  $SupportedArchitectures = [string[]]@()
+
+  if ($null -ne $PrimaryInfo) {
+    if ($EffectiveInstallerType -cin @('nullsoft', 'msi', 'wix', 'inno')) {
+      $RawSupported = & $ReadProperty $PrimaryInfo 'SupportedArchitectures'
+      $SupportedArchitectures = [string[]]@(
+        @($RawSupported) |
+          Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
+          ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } |
+          Where-Object { $_ -cin $ConcreteArchitectures } |
+          Select-Object -Unique
+      )
+    } elseif ($EffectiveInstallerType -ceq 'burn') {
+      # Use the physical Burn PE machine architecture rather than heuristic XML marker narrowing.
+      $BundleArchitecture = [string](& $ReadProperty $PrimaryInfo 'BundleArchitecture')
+      $SupportedArchitectures = [string[]]@(
+        switch ($BundleArchitecture.Trim().ToLowerInvariant()) {
+          'x86' { 'x86'; 'x64'; 'arm64'; break }
+          'x64' { 'x64'; 'arm64'; break }
+          'arm64' { 'arm64'; break }
+        }
+      )
+    } elseif ($EffectiveInstallerType -cin @('msix', 'appx')) {
+      $PackageKind = [string](& $ReadProperty $PrimaryInfo 'PackageKind')
+      $PackageArchitecture = [string](& $ReadProperty $PrimaryInfo 'Architecture')
+      $NormalizedPackageArchitecture = [string]::IsNullOrWhiteSpace($PackageArchitecture) ? '' : $PackageArchitecture.Trim().ToLowerInvariant()
+      if ($PackageKind -ceq 'Package' -and $NormalizedPackageArchitecture -cin $ConcreteArchitectures) {
+        $SupportedArchitectures = [string[]]@($NormalizedPackageArchitecture)
+      }
+    }
+  }
+
+  if (@($SupportedArchitectures).Count -gt 0) {
+    if ($SupportedArchitectures -ccontains $NormalizedDeclared) {
+      return [pscustomobject]@{
+        Status                 = 'Compatible'
+        DeclaredArchitecture   = $NormalizedDeclared
+        SupportedArchitectures = $SupportedArchitectures
+        Message                = $null
+      }
+    }
+    return [pscustomobject]@{
+      Status                 = 'Incompatible'
+      DeclaredArchitecture   = $NormalizedDeclared
+      SupportedArchitectures = $SupportedArchitectures
+      Message                = "The manifest-declared '$NormalizedDeclared' '$EffectiveInstallerType' installer supports only '$($SupportedArchitectures -join ', ')'"
+    }
+  }
+
+  # Honor explicit parser architecture-mismatch diagnostics even when SupportedArchitectures is absent.
+  $Diagnostics = @(& $ReadProperty $ParserInfo 'Diagnostics') | Where-Object { $null -ne $_ }
+  foreach ($Diagnostic in $Diagnostics) {
+    $Kind = [string](& $ReadProperty $Diagnostic 'Kind')
+    $AffectedFields = @(& $ReadProperty $Diagnostic 'AffectedFields')
+    if ($Kind -ceq 'Mismatch' -and $AffectedFields -ccontains 'Architecture') {
+      $Evidence = & $ReadProperty $Diagnostic 'Evidence'
+      $EvidenceSupported = & $ReadProperty $Evidence 'SupportedArchitectures'
+      $ResolvedSupported = [string[]]@(
+        @($EvidenceSupported) |
+          Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
+          ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } |
+          Where-Object { $_ -cin $ConcreteArchitectures } |
+          Select-Object -Unique
+      )
+      $DiagnosticMessage = [string](& $ReadProperty $Diagnostic 'Message')
+      $Message = if (-not [string]::IsNullOrWhiteSpace($DiagnosticMessage)) {
+        $DiagnosticMessage
+      } elseif ($ResolvedSupported.Count -gt 0) {
+        "The manifest-declared '$NormalizedDeclared' '$EffectiveInstallerType' installer supports only '$($ResolvedSupported -join ', ')'"
+      } else {
+        "The manifest-declared '$NormalizedDeclared' '$EffectiveInstallerType' installer does not match the parsed installer architecture"
+      }
+      return [pscustomobject]@{
+        Status                 = 'Incompatible'
+        DeclaredArchitecture   = $NormalizedDeclared
+        SupportedArchitectures = $ResolvedSupported
+        Message                = $Message
+      }
+    }
+  }
+
+  return [pscustomobject]@{
+    Status                 = 'Indeterminate'
+    DeclaredArchitecture   = $NormalizedDeclared
+    SupportedArchitectures = [string[]]@()
+    Message                = $null
+  }
+}
+
 function Get-WinGetInstallerCandidateType {
   <#
   .SYNOPSIS
@@ -1171,6 +1320,16 @@ function Update-WinGetInstallerManifestInstallerMetadata {
               $Diagnostic = New-InstallerDiagnostic -Id 'WindowsInstaller.DeclaredBuilderRetained' -Source 'Windows Installer' -Message "The Windows Installer parser identified '$DetectedType' while the manifest declares '$EffectiveInstallerType'; the declared type is retained." -Kind Mismatch -Areas Metadata -AffectedFields InstallerType -Evidence ([ordered]@{ Declared = $EffectiveInstallerType; Detected = $DetectedType })
               Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry -ConfirmedFamily
             }
+          }
+
+          $DeclaredArchitecture = $Installer.Contains('Architecture') ? [string]$Installer.Architecture : ''
+          $ArchitectureCompatibility = Get-WinGetDeclaredArchitectureCompatibility -DeclaredArchitecture $DeclaredArchitecture -EffectiveInstallerType $EffectiveInstallerType -ParserInfo $ParserInfo
+          if ($ArchitectureCompatibility.Status -ceq 'Incompatible') {
+            $Message = $ArchitectureCompatibility.Message
+            $Diagnostic = New-InstallerDiagnostic -Id 'WinGetManifestUpdate.DeclaredArchitectureMismatch' -Source $ParserInfo.ParserName -Message $Message -Kind Mismatch -Areas Detection, Installability -AffectedFields Architecture -Evidence ([ordered]@{ Declared = $ArchitectureCompatibility.DeclaredArchitecture; SupportedArchitectures = $ArchitectureCompatibility.SupportedArchitectures; InstallerType = $EffectiveInstallerType })
+            Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($Diagnostic) -Installer $Installer -InstallerEntry $InstallerEntry -ConfirmedFamily
+            $null = Write-InstallerDiagnostics -Diagnostic @($DiagnosticCollection | Where-Object Id -CEQ $Diagnostic.Id) -Scenario ManifestUpdate -Logger $Logger
+            throw $Message
           }
 
           Add-WinGetManifestUpdateDiagnostic -Collection $DiagnosticCollection -Diagnostic @($ParserInfo.Diagnostics) -Installer $Installer -InstallerEntry $InstallerEntry -ConfirmedFamily

@@ -158,7 +158,7 @@ Describe 'WinGet known installer manifest updates' -Tag Unit {
       Should -Invoke Get-WinGetInstallerAnalysis -Exactly 0
     }
 
-    It 'Warns about an electron-builder architecture mismatch without changing the entry architecture' {
+    It 'Throws when an electron-builder NSIS parser reports an architecture mismatch' {
       Mock Get-NSISInfo {
         [pscustomobject]@{
           InstallerType              = 'nullsoft'
@@ -176,12 +176,99 @@ Describe 'WinGet known installer manifest updates' -Tag Unit {
         ProductCode   = 'Old.Product'
       }
 
-      $Result = Update-WinGetInstallerManifestInstallerMetadata -Installer $Installer -OldInstaller ($Installer | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger
+      { Update-WinGetInstallerManifestInstallerMetadata -Installer $Installer -OldInstaller ($Installer | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger } |
+        Should -Throw '*packages x64, not the requested x86 architecture*'
 
-      $Result.Architecture | Should -Be 'x86'
-      $Result.ProductCode | Should -Be 'ElectronBuilder.Product'
-      @($Script:LogMessages | Where-Object { $_.Message -match 'NSIS.ElectronBuilder.ArchitectureMismatch' -and $_.Level -eq 'Warning' }) | Should -HaveCount 1
+      $Installer.Architecture | Should -Be 'x86'
+      @($Script:LogMessages | Where-Object { $_.Message -match 'WinGetManifestUpdate\.DeclaredArchitectureMismatch' -and $_.Level -eq 'Error' }) | Should -HaveCount 1
       Should -Invoke Get-NSISInfo -Exactly 1 -ParameterFilter { $Architecture -eq 'x86' }
+    }
+
+    It 'Blocks an arm64-only electron-builder NSIS installer declared as x64 and accepts dual-arch payloads' {
+      Mock Get-NSISInfo {
+        param($Path, $Architecture)
+        [pscustomobject]@{
+          InstallerType              = 'Nullsoft'
+          ProductCode                = 'Orca.Product'
+          WritesAppsAndFeaturesEntry = $true
+          IsElectronBuilder          = $true
+          SupportedArchitectures     = @('arm64')
+          Diagnostics                = @()
+        }
+      }
+      $X64Installer = [ordered]@{
+        Architecture  = 'x64'
+        InstallerType = 'nullsoft'
+        InstallerUrl  = $Script:InstallerUrl
+        ProductCode   = 'Old.Product'
+      }
+
+      { Update-WinGetInstallerManifestInstallerMetadata -Installer $X64Installer -OldInstaller ($X64Installer | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger } |
+        Should -Throw "*manifest-declared 'x64' 'nullsoft' installer supports only 'arm64'*"
+
+      Mock Get-NSISInfo {
+        [pscustomobject]@{
+          InstallerType              = 'Nullsoft'
+          ProductCode                = 'DualArch.Product'
+          WritesAppsAndFeaturesEntry = $true
+          IsElectronBuilder          = $true
+          SupportedArchitectures     = @('x86', 'x64')
+          Diagnostics                = @()
+        }
+      }
+      $Result = Update-WinGetInstallerManifestInstallerMetadata -Installer $X64Installer -OldInstaller ($X64Installer | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger
+      $Result.ProductCode | Should -Be 'DualArch.Product'
+    }
+
+    It 'Blocks incompatible declared architectures across MSI, Inno, Burn PE, and single-package MSIX while permitting compatible or indeterminate cases' {
+      Mock Get-MsiInstallerInfo {
+        [pscustomobject]@{ ProductCode = '{ARM64-MSI}'; InstallerBuilder = 'WiX'; SupportedArchitectures = @('arm64'); Diagnostics = @() }
+      }
+      $MsiX64 = [ordered]@{ Architecture = 'x64'; InstallerType = 'wix'; InstallerUrl = $Script:InstallerUrl; ProductCode = '{OLD}' }
+      { Update-WinGetInstallerManifestInstallerMetadata -Installer $MsiX64 -OldInstaller ($MsiX64 | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger } |
+        Should -Throw "*manifest-declared 'x64' 'wix' installer supports only 'arm64'*"
+
+      Mock Get-MsiInstallerInfo {
+        [pscustomobject]@{ ProductCode = '{X86-MSI}'; InstallerBuilder = 'MSI'; SupportedArchitectures = @('x86', 'x64', 'arm64'); Diagnostics = @() }
+      }
+      $MsiResult = Update-WinGetInstallerManifestInstallerMetadata -Installer $MsiX64 -OldInstaller ($MsiX64 | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger
+      $MsiResult.ProductCode | Should -Be '{X86-MSI}'
+
+      Mock Get-InnoInfo {
+        [pscustomobject]@{ InstallerType = 'Inno'; ProductCode = 'Inno.Arm64'; WritesAppsAndFeaturesEntry = $true; SupportedArchitectures = @('arm64'); Diagnostics = @() }
+      }
+      $InnoX64 = [ordered]@{ Architecture = 'x64'; InstallerType = 'inno'; InstallerUrl = $Script:InstallerUrl; ProductCode = 'Old.Inno' }
+      { Update-WinGetInstallerManifestInstallerMetadata -Installer $InnoX64 -OldInstaller ($InnoX64 | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger } |
+        Should -Throw "*manifest-declared 'x64' 'inno' installer supports only 'arm64'*"
+
+      Mock Get-BurnInfo {
+        [pscustomobject]@{ InstallerType = 'Burn'; ProductCode = '{ARM64-BURN}'; BundleArchitecture = 'arm64'; SupportedArchitectures = @('arm64'); Diagnostics = @() }
+      }
+      $BurnX64 = [ordered]@{ Architecture = 'x64'; InstallerType = 'burn'; InstallerUrl = $Script:InstallerUrl; ProductCode = '{OLD-BURN}' }
+      { Update-WinGetInstallerManifestInstallerMetadata -Installer $BurnX64 -OldInstaller ($BurnX64 | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger } |
+        Should -Throw "*manifest-declared 'x64' 'burn' installer supports only 'arm64'*"
+
+      # An x86 Burn PE bundle must not be blocked even when XML marker heuristics narrow SupportedArchitectures.
+      Mock Get-BurnInfo {
+        [pscustomobject]@{ InstallerType = 'Burn'; ProductCode = '{X86-BURN}'; BundleArchitecture = 'x86'; SupportedArchitectures = @('x64', 'arm64'); Diagnostics = @() }
+      }
+      $BurnX86 = [ordered]@{ Architecture = 'x86'; InstallerType = 'burn'; InstallerUrl = $Script:InstallerUrl; ProductCode = '{OLD-BURN}' }
+      $BurnResult = Update-WinGetInstallerManifestInstallerMetadata -Installer $BurnX86 -OldInstaller ($BurnX86 | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger
+      $BurnResult.ProductCode | Should -Be '{X86-BURN}'
+
+      Mock Get-MSIXInfo {
+        [pscustomobject]@{ InstallerType = 'msix'; PackageKind = 'Package'; Architecture = 'arm64'; Version = '1.0.0.0'; Diagnostics = @() }
+      }
+      $MsixX64 = [ordered]@{ Architecture = 'x64'; InstallerType = 'msix'; InstallerUrl = $Script:InstallerUrl }
+      { Update-WinGetInstallerManifestInstallerMetadata -Installer $MsixX64 -OldInstaller ($MsixX64 | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger } |
+        Should -Throw "*manifest-declared 'x64' 'msix' installer supports only 'arm64'*"
+
+      # MSIX bundles expose only one nested manifest architecture and must remain indeterminate.
+      Mock Get-MSIXInfo {
+        [pscustomobject]@{ InstallerType = 'msix'; PackageKind = 'Bundle'; Architecture = 'arm64'; Version = '1.0.0.0'; Diagnostics = @() }
+      }
+      $BundleResult = Update-WinGetInstallerManifestInstallerMetadata -Installer $MsixX64 -OldInstaller ($MsixX64 | Copy-Object) -InstallerEntry ([ordered]@{}) -InstallerFiles $Script:InstallerFiles -Logger $Script:Logger
+      $BundleResult.Architecture | Should -Be 'x64'
     }
 
     It 'Uses each installer entry architecture when one NSIS URL exposes different ProductCodes' {
