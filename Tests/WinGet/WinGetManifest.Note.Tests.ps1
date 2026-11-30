@@ -106,6 +106,18 @@ Describe 'Copy-WinGetManifestNote' -Tag Unit {
     [regex]::Matches($Result, '(?m)^#[ \t]*ReleaseNotesUrl:').Count | Should -Be 1
     $Result | Should -BeExactly $Content
   }
+  It 'leaves a block that explains several fields the content already records as comments alone' {
+    # A published document states the help-centre fields of a locale as one comment block, so the
+    # fields are named by the block itself rather than by the line that follows it.
+    $Reference = @($Header + '' + '# The help centre blocks automated requests.' + '# ReleaseNotesUrl: https://example.test/hc/articles/1' + '# Documentations:' + '# - DocumentLabel: Example' + '#   DocumentUrl: https://example.test/hc/categories/1' + $Identity + $Tail) -join "`n"
+    $Content = @($Header + '' + '# support.example.test does not answer automated requests, so this URL is commented out.' + '# ReleaseNotesUrl: https://example.test/hc/articles/2' + '# support.example.test does not answer automated requests, so this block is commented out.' + '# Documentations:' + '# - DocumentLabel: Example' + '#   DocumentUrl: https://example.test/hc/categories/2' + $Identity + $Tail) -join "`n"
+
+    $Result = Copy-WinGetManifestNote -Reference $Reference -Content $Content
+
+    [regex]::Matches($Result, '(?m)^#[ \t]*ReleaseNotesUrl:').Count | Should -Be 1
+    [regex]::Matches($Result, '(?m)^#[ \t]*Documentations:').Count | Should -Be 1
+    $Result | Should -BeExactly $Content
+  }
   It 'treats a block the content states with other line endings as already stated' {
     $Reference = @($Header + '' + $Identity + $Tail) -join "`n"
     $Content = @($Header + '' + $Identity + $Tail) -join "`r`n"

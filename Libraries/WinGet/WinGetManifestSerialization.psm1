@@ -615,15 +615,28 @@ function Copy-WinGetManifestNote {
         })
     }
 
+    # The comparison below ignores line endings, because a published document is read with the endings
+    # it was stored with while a generated document states its own.
+    $ContentNormalized = $Content -replace "`r`n", "`n"
     $Lines = [System.Collections.Generic.List[string]]::new([string[]]($Content -split '\r?\n'))
     foreach ($Block in $Blocks) {
       # The content may state the block itself, which is how the generated header needs no insertion.
-      # The comparison ignores line endings, because a published document is read with the endings it
-      # was stored with while a generated document states its own.
-      if (($Content -replace "`r`n", "`n").Contains($Block.Text)) { continue }
-      # A document that already records this field as a comment needs no second one, which is what a
-      # field whose URL fails validation looks like once it has been commented out.
-      if ($Block.Anchor -and (($Content -replace "`r`n", "`n") -match "(?m)^#[ \t]*$([regex]::Escape($Block.Anchor)):")) { continue }
+      if ($ContentNormalized.Contains($Block.Text)) { continue }
+      # A block that names the fields it explains is a comment about them rather than about the line
+      # after it, so those names decide whether the document already carries the explanation. A field
+      # whose URL fails validation is written as a comment, and the reference block would then explain
+      # a value the document no longer states.
+      $NotedFields = [System.Collections.Generic.List[string]]::new()
+      foreach ($BlockLine in $Block.Lines) {
+        $NotedMatch = [regex]::Match($BlockLine, '^#[ \t]*(?<Field>[A-Za-z][A-Za-z0-9]*):')
+        if ($NotedMatch.Success) { $NotedFields.Add($NotedMatch.Groups['Field'].Value) }
+      }
+      if ($NotedFields.Count -eq 0 -and $Block.Anchor) { $NotedFields.Add($Block.Anchor) }
+      $ContentStatesNotes = $NotedFields.Count -gt 0
+      foreach ($NotedField in $NotedFields) {
+        if ($ContentNormalized -notmatch "(?m)^#[ \t]*$([regex]::Escape($NotedField)):") { $ContentStatesNotes = $false }
+      }
+      if ($ContentStatesNotes) { continue }
 
       $AnchorLine = $Block.Anchor ? (Find-WinGetManifestFieldLine -Lines $Lines -Field $Block.Anchor) : $null
       if (-not $AnchorLine) { $AnchorLine = Find-WinGetManifestFieldLine -Lines $Lines -Field 'ManifestType' }
