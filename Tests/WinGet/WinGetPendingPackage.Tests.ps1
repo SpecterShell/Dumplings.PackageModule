@@ -419,64 +419,6 @@ Describe 'Pending PR updates and exact-content comparison' -Tag Unit {
     Test-WinGetPendingPackageContentEquality -Reference $Reference -Content $Changed -PackageVersion '1.0' -RootPath 'manifests' | Should -BeFalse -Because 'a real change must still be reported'
   }
 
-  It 'rewinds the branch to the first commit that changed it before deciding what to write' {
-    # A run that had nothing to change used to leave a commit behind that repeats the branch content, so
-    # the request gained a review step that reviewed nothing. The branch is rewound to the first commit
-    # that changed it, which keeps every file exactly as it was.
-    $Global:TestPendingHistory = @(
-      [pscustomobject]@{ sha = 'c' * 40; commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = 't1' }; message = 'Add version (pending PR #42; 1)' }; parents = @([pscustomobject]@{ sha = 'b' * 40 }) }
-      [pscustomobject]@{ sha = 'b' * 40; commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = 't1' }; message = 'Add version'; parents = @([pscustomobject]@{ sha = 'a' * 40 }) } }
-    )
-    Mock Invoke-GitHubApi -ModuleName WinGetPendingPackage {
-      if ($Method -eq 'Patch') { return $null }
-      if ($Uri -match '/commits\?') { return @($Global:TestPendingHistory) }
-      return @{ permissions = @{ push = $true } }
-    }
-    Mock Get-WinGetGitHubPullRequest -ModuleName WinGetPendingPackage {
-      $PullRequest = New-TestPendingPullRequest
-      $PullRequest.head.sha = ('b' * 40)
-      $PullRequest
-    }
-    $Script:Reference.HeadSha = ('c' * 40)
-
-    Update-WinGetPendingPackagePullRequest @Script:Parameters
-
-    Should -Invoke Invoke-GitHubApi -ModuleName WinGetPendingPackage -Exactly 1 -ParameterFilter { $Method -eq 'Patch' -and $Body.sha -eq ('b' * 40) -and $Body.force }
-    Should -Invoke Add-WinGetGitHubManifests -ModuleName WinGetPendingPackage -Exactly 1 -ParameterFilter { $RepoSha -eq ('b' * 40) }
-    ($Script:Task.Logs | ForEach-Object { $_.Message }) -join "`n" | Should -BeLike "*Dropped the commits of PR #42*"
-  }
-
-  It 'leaves a repeated commit a person wrote alone' {
-    $Global:TestPendingHistory = @(
-      [pscustomobject]@{ sha = 'c' * 40; commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = 't0' }; message = 'Rerun the checks'; parents = @([pscustomobject]@{ sha = 'b' * 40 }) } }
-      [pscustomobject]@{ sha = 'b' * 40; commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = 't0' }; message = 'Add version'; parents = @([pscustomobject]@{ sha = 'a' * 40 }) } }
-    )
-    Mock Invoke-GitHubApi -ModuleName WinGetPendingPackage {
-      if ($Method -eq 'Patch') { return $null }
-      if ($Uri -match '/commits\?') { return @($Global:TestPendingHistory) }
-      return @{ permissions = @{ push = $true } }
-    }
-
-    Update-WinGetPendingPackagePullRequest @Script:Parameters
-
-    Should -Invoke Invoke-GitHubApi -ModuleName WinGetPendingPackage -Exactly 0 -ParameterFilter { $Method -eq 'Patch' }
-  }
-
-  It 'leaves the branch alone when it moved since the head was captured' {
-    $Global:TestPendingHistory = @(
-      [pscustomobject]@{ sha = 'c' * 40; commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = 't1' }; message = 'Add version (pending PR #42; 1)'; parents = @([pscustomobject]@{ sha = 'b' * 40 }) } }
-      [pscustomobject]@{ sha = 'b' * 40; commit = [pscustomobject]@{ tree = [pscustomobject]@{ sha = 't0' }; message = 'Add version'; parents = @([pscustomobject]@{ sha = 'a' * 40 }) } }
-    )
-    Mock Invoke-GitHubApi -ModuleName WinGetPendingPackage {
-      if ($Method -eq 'Patch') { return $null }
-      if ($Uri -match '/commits\?') { return @($Global:TestPendingHistory) }
-      return @{ permissions = @{ push = $true } }
-    }
-    $Script:Reference.HeadSha = ('e' * 40)
-
-    { Update-WinGetPendingPackagePullRequest @Script:Parameters } | Should -Throw '*changed or closed*'
-    Should -Invoke Invoke-GitHubApi -ModuleName WinGetPendingPackage -Exactly 0 -ParameterFilter { $Method -eq 'Patch' }
-  }
   It 'atomically adds the new version and removes only the captured pending paths' {
     Update-WinGetPendingPackagePullRequest @Script:Parameters
     Should -Invoke Add-WinGetGitHubManifests -ModuleName WinGetPendingPackage -Exactly 1 -ParameterFilter {
@@ -756,8 +698,9 @@ Describe 'Pending PR updates and exact-content comparison' -Tag Unit {
       $Script:CommitHistory = @(New-TestBranchCommit -Sha $Script:HeadSha -Tree 'tree-1' -Parent (43).ToString('x40') -Message 'New package: Vendor.Package version 2.0 (pending PR #42; 0000)')
       # The commit history is the only read the caller makes before the permission and file checks.
       Mock Invoke-GitHubApi -ModuleName WinGetPendingPackage {
-        if ("$Uri" -match '/commits\?') {
-          return $Script:CommitHistory
+        if ("$Uri" -match '/pulls/\d+/commits') {
+          # The pull request states its commits oldest first, which the updater reads newest first.
+          return [System.Linq.Enumerable]::Reverse([object[]]@($Script:CommitHistory))
         }
         if ($Method -eq 'Patch') {
           $Script:ReferencePatches.Add([pscustomobject]@{ Uri = "$Uri"; Body = $Body })

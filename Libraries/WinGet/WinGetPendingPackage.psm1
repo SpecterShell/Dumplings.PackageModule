@@ -332,15 +332,15 @@ function Update-WinGetPendingPackagePullRequest {
   # carries, so an empty commit a person made on purpose stays. Nothing is dropped when the branch moved
   # since the caller read it, because the commits examined would not be the ones that were read.
   $CleanedHead = $Reference.HeadSha
-  # The history is read page by page, so a long-lived branch is never truncated to its first page and its
-  # tip stays examined exactly when it matters.
+  $EmptyCommitMarker = "(pending PR #${Number};"
+  # The pull request states its own commits, oldest first: that is exactly the set a reviewer sees, and it
+  # is a cheaper read than the whole branch history. They are collected newest first here.
   $EmptyCommitHistory = [System.Collections.Generic.List[object]]::new()
   for ($EmptyCommitPage = 1; $true; $EmptyCommitPage++) {
-    $EmptyCommitBatch = @(Invoke-GitHubApi -Uri "https://api.github.com/repos/$($Reference.RepoOwner)/$($Reference.RepoName)/commits?sha=$([Uri]::EscapeDataString($Reference.RepoBranch))&per_page=100&page=${EmptyCommitPage}" -ErrorAction Stop)
-    $EmptyCommitBatch | ForEach-Object { $EmptyCommitHistory.Add($_) }
+    $EmptyCommitBatch = @(Invoke-GitHubApi -Uri "https://api.github.com/repos/${RepoOwner}/${RepoName}/pulls/${Number}/commits?per_page=100&page=${EmptyCommitPage}" -ErrorAction Stop)
+    $EmptyCommitBatch | ForEach-Object { $EmptyCommitHistory.Insert(0, $_) }
     if ($EmptyCommitBatch.Count -lt 100) { break }
   }
-  $EmptyCommitMarker = "(pending PR #${Number};"
   if ($EmptyCommitHistory.Count -ge 2 -and [string]$EmptyCommitHistory[0].sha -ceq $Reference.HeadSha) {
     # A commit changes nothing when it carries the tree of the commit before it, so the history is walked
     # once from its tip and the count stops at the first commit that does change the branch, which is
