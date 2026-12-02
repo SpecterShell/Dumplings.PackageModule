@@ -323,6 +323,56 @@ function Update-WinGetPendingPackagePullRequest {
   )
 
   $Number = $Reference.PullRequest.number
+  # A run that had nothing to change used to leave a commit behind that repeats the branch content, which
+  # adds a review step that reviews nothing. Those trailing commits are dropped before the update, so the
+  # request keeps one commit per real change; the tree is untouched, so this never alters a manifest.
+  # GitHub cannot rewrite a commit, but a trailing commit that repeats its parent tree can be dropped by
+  # moving the branch reference back to the last commit that changed one, which leaves every file exactly
+  # as it was. Only a commit this automation wrote is dropped, recognised by the marker its message
+  # carries, so an empty commit a person made on purpose stays. Nothing is dropped when the branch moved
+  # since the caller read it, because the commits examined would not be the ones that were read.
+  $CleanedHead = $Reference.HeadSha
+  # The history is read page by page, so a long-lived branch is never truncated to its first page and its
+  # tip stays examined exactly when it matters.
+  $EmptyCommitHistory = [System.Collections.Generic.List[object]]::new()
+  for ($EmptyCommitPage = 1; $true; $EmptyCommitPage++) {
+    $EmptyCommitBatch = @(Invoke-GitHubApi -Uri "https://api.github.com/repos/$($Reference.RepoOwner)/$($Reference.RepoName)/commits?sha=$([Uri]::EscapeDataString($Reference.RepoBranch))&per_page=100&page=${EmptyCommitPage}" -ErrorAction Stop)
+    $EmptyCommitBatch | ForEach-Object { $EmptyCommitHistory.Add($_) }
+    if ($EmptyCommitBatch.Count -lt 100) { break }
+  }
+  $EmptyCommitMarker = "(pending PR #${Number};"
+  if ($EmptyCommitHistory.Count -ge 2 -and [string]$EmptyCommitHistory[0].sha -ceq $Reference.HeadSha) {
+    # A commit changes nothing when it carries the tree of the commit before it, so the history is walked
+    # once from its tip and the count stops at the first commit that does change the branch, which is
+    # where the reference has to point to drop the repeats without touching a file.
+    $EmptyCommitDropped = 0
+    $EmptyCommitPosition = 0
+    while ($EmptyCommitPosition -lt ($EmptyCommitHistory.Count - 1)) {
+      $EmptyCommitStep = $EmptyCommitHistory[$EmptyCommitPosition]
+      $EmptyCommitParent = $EmptyCommitHistory[$EmptyCommitPosition + 1]
+      if (
+        -not (
+          [string]$EmptyCommitStep.commit.tree.sha -ceq [string]$EmptyCommitParent.commit.tree.sha -and
+          [string]$EmptyCommitStep.parents[0].sha -ceq [string]$EmptyCommitParent.sha -and
+          [string]$EmptyCommitStep.commit.message -match [regex]::Escape($EmptyCommitMarker)
+        )
+      ) { break }
+      $EmptyCommitDropped = $EmptyCommitPosition + 1
+      $EmptyCommitPosition++
+    }
+    if ($EmptyCommitDropped -gt 0) {
+      $EmptyCommitTarget = [string]$EmptyCommitHistory[$EmptyCommitDropped].sha
+      $null = Invoke-GitHubApi -Uri "https://api.github.com/repos/$($Reference.RepoOwner)/$($Reference.RepoName)/git/refs/heads/$([Uri]::EscapeDataString($Reference.RepoBranch))" -Method Patch -Body @{
+        sha   = $EmptyCommitTarget
+        force = $true
+      } -ErrorAction Stop
+      $CleanedHead = $EmptyCommitTarget
+    }
+  }
+  if ($CleanedHead -cne $Reference.HeadSha) {
+    $Task.Log("Dropped the commits of PR #${Number} that repeated the branch content, from $($Reference.HeadSha) to ${CleanedHead}", 'Info')
+    $Reference.HeadSha = $CleanedHead
+  }
   $Current = Get-WinGetGitHubPullRequest -PullRequestNumber $Number -RepoOwner $RepoOwner -RepoName $RepoName
   if ($Current.state -ne 'open' -or $Current.merged -or $Current.draft -or $Current.head.sha -cne $Reference.HeadSha -or $Current.head.ref -cne $Reference.RepoBranch -or $Current.head.repo.full_name -ine "$($Reference.RepoOwner)/$($Reference.RepoName)" -or $Current.user.login -ine $Reference.PullRequest.user.login -or $Current.base.ref -cne $Reference.PullRequest.base.ref -or $Current.base.repo.full_name -ine $Reference.PullRequest.base.repo.full_name) {
     throw "Referenced PR #${Number} changed or closed. Rerun before updating it."
