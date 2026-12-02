@@ -218,11 +218,12 @@ function Test-WinGetPendingPackageContentEquality {
     [Parameter(Mandatory)][string]$RootPath
   )
   $Identifier = $Reference.Manifest.PackageIdentifier
-  $OldPrefix = Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $Reference.PackageVersion -RootPath $RootPath
-  $NewPrefix = Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $PackageVersion -RootPath $RootPath
-  $OldFiles = @(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Reference.Content -PackageIdentifier $Identifier -Prefix $OldPrefix)
-  $NewFiles = @(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Content -PackageIdentifier $Identifier -Prefix $NewPrefix)
-  return Test-ObjectValueEqual -Left @($OldFiles | Sort-Object path) -Right @($NewFiles | Sort-Object path)
+  # The documents are compared by path, because the two bundles enumerate their locales in a
+  # different order: a published set is stored alphabetically while a generated one states the default
+  # locale first. A dictionary has no property for the pipeline to sort by, so the key is read through
+  # a script block; sorting by a missing property would silently compare the bundles in their own
+  # order and report every identical pair as a change.
+  return Test-ObjectValueEqual -Left @(@(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Reference.Content -PackageIdentifier $Identifier -Prefix (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $Reference.PackageVersion -RootPath $RootPath)) | Sort-Object -Property { $_.path }) -Right @(@(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Content -PackageIdentifier $Identifier -Prefix (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $PackageVersion -RootPath $RootPath)) | Sort-Object -Property { $_.path })
 }
 
 function Get-WinGetPendingPackageAuthorToken {

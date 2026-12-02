@@ -378,6 +378,30 @@ Describe 'Pending PR updates and exact-content comparison' -Tag Unit {
     Mock Get-WinGetGitHubApiTokenUser -ModuleName WinGetPendingPackage { throw 'Unexpected author-token probe.' }
   }
 
+  It 'reports identical documents as unchanged even when the locales are enumerated in another order' {
+    # A published set is stored alphabetically while a generated one states the default locale first, so
+    # the comparison has to order by path. A dictionary offers no property for the pipeline to sort by,
+    # and an unsorted comparison reported every identical set as changed, which committed empty changes.
+    function New-TestTwoLocaleBundle {
+      param ([string[]]$Order)
+      $Default = (New-TestPendingContent -Version '1.0').Locale['en-US']
+      $Bundle = [ordered]@{ Version = $Script:Content.Version; Installer = $Script:Content.Installer; Locale = [ordered]@{} }
+      $Documents = [ordered]@{ 'en-US' = $Default; 'zh-CN' = $Default.Replace('PackageLocale: en-US', 'PackageLocale: zh-CN').Replace('ManifestType: defaultLocale', 'ManifestType: locale') }
+      $Order | ForEach-Object { $Bundle.Locale[$_] = $Documents[$_] }
+      return $Bundle
+    }
+
+    $ReferenceContent = New-TestTwoLocaleBundle -Order @('en-US', 'zh-CN')
+    $Reference = [pscustomobject]@{ Content = $ReferenceContent; PackageVersion = '1.0'; Manifest = (ConvertFrom-WinGetManifestYaml -Content $ReferenceContent) }
+
+    Test-WinGetPendingPackageContentEquality -Reference $Reference -Content (New-TestTwoLocaleBundle -Order @('en-US', 'zh-CN')) -PackageVersion '1.0' -RootPath 'manifests' | Should -BeTrue
+    Test-WinGetPendingPackageContentEquality -Reference $Reference -Content (New-TestTwoLocaleBundle -Order @('zh-CN', 'en-US')) -PackageVersion '1.0' -RootPath 'manifests' | Should -BeTrue -Because 'the order of the locale documents is not a change'
+
+    $Changed = New-TestTwoLocaleBundle -Order @('zh-CN', 'en-US')
+    $Changed.Locale['en-US'] = $Changed.Locale['en-US'].Replace('ShortDescription: Test package.', 'ShortDescription: Changed package.')
+    Test-WinGetPendingPackageContentEquality -Reference $Reference -Content $Changed -PackageVersion '1.0' -RootPath 'manifests' | Should -BeFalse -Because 'a real change must still be reported'
+  }
+
   It 'atomically adds the new version and removes only the captured pending paths' {
     Update-WinGetPendingPackagePullRequest @Script:Parameters
     Should -Invoke Add-WinGetGitHubManifests -ModuleName WinGetPendingPackage -Exactly 1 -ParameterFilter {
