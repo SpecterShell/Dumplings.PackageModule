@@ -555,7 +555,7 @@ function Send-WinGetManifest {
         $TrustedUsers = @($Task.Config['WinGetExistingPackageTrustedUsers'] ?? $Global:DumplingsPreference['WinGetExistingPackageTrustedUsers'] ?? @())
         if (-not $TrustedUsers.Count) { throw 'Existing-package PR updates require WinGetExistingPackageTrustedUsers.' }
         $SearchLimit = [int]($Task.Config['WinGetExistingPackageSearchLimit'] ?? $Global:DumplingsPreference['WinGetExistingPackageSearchLimit'] ?? 30)
-        $PendingReference = Get-WinGetPendingPackageReference -Task $Task -PackageIdentifier $RefPackageIdentifier -TrustedUser $TrustedUsers -RepoOwner $UpstreamRepoOwner -RepoName $UpstreamRepoName -RepoBranch $UpstreamRepoBranch -RootPath $RootPath -SearchLimit $SearchLimit -PublishedPackageVersion $PublishedPackageVersion -AllowMissing
+        $PendingReference = Get-WinGetPendingPackageReference -Task $Task -PackageIdentifier $RefPackageIdentifier -TrustedUser $TrustedUsers -RepoOwner $UpstreamRepoOwner -RepoName $UpstreamRepoName -RepoBranch $UpstreamRepoBranch -RootPath $RootPath -SearchLimit $SearchLimit -PublishedPackageVersion $PublishedPackageVersion -SubmittedPackageVersion $NewPackageVersion -AllowMissing
         if ($PendingReference) {
           $RefPackageVersion = $PendingReference.PackageVersion
           if ([WinGetVersion]$NewPackageVersion -lt [WinGetVersion]$RefPackageVersion) { throw "Refusing to downgrade pending version ${RefPackageVersion} to ${NewPackageVersion}." }
