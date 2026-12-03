@@ -1585,6 +1585,13 @@ function Update-WinGetLocaleManifest {
     Update the locale manifest using the provided locale entries
   .PARAMETER PackageVersion
     The package version to use for updating the locale manifest
+  .PARAMETER ReleaseYear
+    The year the release being written belongs to, used to date the copyright statement a locale
+    inherits. Such a statement states the last year it covers, which is the year of the release it
+    shipped with, so a version rewritten long after it shipped keeps the year the publisher stated
+    instead of claiming a year the release was never distributed in. A statement the locale entries
+    author is left alone, because the publisher text is not rewritten here. Zero means the release
+    year is unknown, and the statement is dated as it always was.
   #>
   param (
     [Parameter(Position = 0, Mandatory, HelpMessage = 'The old locale manifests to update')]
@@ -1593,6 +1600,9 @@ function Update-WinGetLocaleManifest {
     [System.Collections.IDictionary[]]$LocaleEntries = @(),
     [Parameter(Mandatory, HelpMessage = 'The package version to use for updating the locale manifest')]
     [string]$PackageVersion,
+    [Parameter(HelpMessage = 'The year the release being written belongs to, or zero when it is unknown')]
+    [ValidateRange(0, 9999)]
+    [int]$ReleaseYear = 0,
     [Parameter(DontShow, HelpMessage = 'The scriptblock or method for logging')]
     [ValidateScript({ Get-Member -InputObject $_ -Name 'Invoke' -MemberType 'Method' })]
     $Logger = { param($Message, $Level) Write-Host $Message }
@@ -1609,11 +1619,17 @@ function Update-WinGetLocaleManifest {
     # Clean up volatile fields
     if ($LocaleManifest.Contains('ReleaseNotes')) { $LocaleManifest.Remove('ReleaseNotes') }
     # Update Copyright
+    # A locale that supplies no statement of its own inherits the statement of the version this one is
+    # written from, whose last year belongs to that earlier release. The year therefore moves to the year
+    # of this release rather than to the current one: a version rewritten years after it shipped keeps the
+    # year the publisher stated, while a release published today still reads as current.
     if ($LocaleManifest.Contains('Copyright')) {
       $Match = [regex]::Matches($LocaleManifest.Copyright, '20\d{2}(?!-)')
       if ($Match.Count -gt 0) {
-        $LatestYear = $Match.Value | Sort-Object -Bottom 1
-        $Match.Where({ $_.Value -eq $LatestYear }).ForEach({ $LocaleManifest.Copyright = $LocaleManifest.Copyright.Remove($_.Index, $_.Length).Insert($_.Index, (Get-Date).Year.ToString()) })
+        $CopyrightYear = $ReleaseYear -gt 0 ? $ReleaseYear : (Get-Date).Year
+        @($Match | Where-Object -FilterScript { $_.Value -eq ($Match.Value | Sort-Object -Bottom 1) }) | ForEach-Object {
+          $LocaleManifest.Copyright = $LocaleManifest.Copyright.Remove($_.Index, $_.Length).Insert($_.Index, $CopyrightYear.ToString())
+        }
       }
     }
 
@@ -1749,11 +1765,18 @@ function Update-WinGetManifest {
       $LocaleDocument['ManifestVersion'] = $Script:WinGetAuthoringManifestVersion
       $LocaleDocuments.Add($LocaleDocument)
     }
-    $UpdatedLocaleDocuments = @(Update-WinGetLocaleManifest -OldLocaleManifests ([System.Collections.IDictionary[]]$LocaleDocuments.ToArray()) -LocaleEntries $LocaleEntries -PackageVersion $PackageVersion -Logger $Logger)
+    # A statement a locale inherits is dated to the release it is delivered with, so the year the
+    # release belongs to is read from the entries this run writes rather than from the clock.
+    $ReleaseYear = 0
+    foreach ($UpdatedInstaller in $UpdatedInstallers) {
+      if (-not $UpdatedInstaller.Contains('ReleaseDate') -or [string]::IsNullOrWhiteSpace([string]$UpdatedInstaller['ReleaseDate'])) { continue }
+      $ReleaseDate = [datetime]::MinValue
+      $ReleaseYear = if ($UpdatedInstaller['ReleaseDate'] -is [datetime] -or $UpdatedInstaller['ReleaseDate'] -is [System.DateTimeOffset]) { $UpdatedInstaller['ReleaseDate'].Year } elseif ([datetime]::TryParse([string]$UpdatedInstaller['ReleaseDate'], [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$ReleaseDate)) { $ReleaseDate.Year }
+    }
 
     $DefaultLocalization = [ordered]@{}
     $Localizations = [System.Collections.Generic.List[object]]::new()
-    foreach ($LocaleDocument in $UpdatedLocaleDocuments) {
+    foreach ($LocaleDocument in @(Update-WinGetLocaleManifest -OldLocaleManifests ([System.Collections.IDictionary[]]$LocaleDocuments.ToArray()) -LocaleEntries $LocaleEntries -PackageVersion $PackageVersion -ReleaseYear $ReleaseYear -Logger $Logger)) {
       $Localization = [ordered]@{}
       foreach ($Key in $LocaleDocument.Keys) {
         if ($Key -cnotin @('PackageIdentifier', 'PackageVersion', 'ManifestType', 'ManifestVersion')) {

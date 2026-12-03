@@ -171,6 +171,39 @@ Describe 'Trusted pending-package reference selection' -Tag Unit {
     (Get-WinGetPendingPackageReference @Script:Parameters).PullRequest.number | Should -Be 43
   }
 
+  It 'selects the PR that adds the submitted version even when it sorts below the published one' {
+    # A build the publisher no longer serves is delivered beside the versions that followed it, so
+    # the PR that already adds it is the one the submission rewrites in place.
+    $Script:Parameters.PublishedPackageVersion = '4.280.1.1002'
+    $Script:Parameters.SubmittedPackageVersion = '4.80.0.1060'
+    $Script:Versions[42] = '4.80.0.1060'
+    $Script:Files[42] = @(New-TestPendingFiles -Version '4.80.0.1060')
+
+    (Get-WinGetPendingPackageReference @Script:Parameters).PullRequest.number | Should -Be 42
+  }
+
+  It 'keeps the published-version gate when the submission names no version' {
+    $Script:Parameters.PublishedPackageVersion = '4.280.1.1002'
+    $Script:Parameters.AllowMissing = $true
+    $Script:Versions[42] = '4.80.0.1060'
+    $Script:Files[42] = @(New-TestPendingFiles -Version '4.80.0.1060')
+
+    Get-WinGetPendingPackageReference @Script:Parameters | Should -BeNullOrEmpty
+    $Script:Task.Logs.Where({ $_.Level -eq 'Warning' }).Message | Should -BeLike '*4.80.0.1060*does not sort above*4.280.1.1002*'
+  }
+
+  It 'prefers the submitted version over a higher pending version another PR states' {
+    $Script:Parameters.PublishedPackageVersion = '4.280.1.1002'
+    $Script:Parameters.SubmittedPackageVersion = '4.80.0.1060'
+    $Script:Versions[42] = '4.80.0.1060'
+    $Script:Files[42] = @(New-TestPendingFiles -Version '4.80.0.1060')
+    $Script:PullRequests[43] = New-TestPendingPullRequest -Number 43 -Version '5.22.0.1102'
+    $Script:Versions[43] = '5.22.0.1102'
+    $Script:Files[43] = @(New-TestPendingFiles -Version '5.22.0.1102')
+
+    (Get-WinGetPendingPackageReference @Script:Parameters).PullRequest.number | Should -Be 42
+  }
+
   It 'explains when a changed version scheme sorts below the published version' {
     $Script:Parameters.PublishedPackageVersion = '4.0.0.0-nightly20260509'
     $Script:Parameters.AllowMissing = $true
