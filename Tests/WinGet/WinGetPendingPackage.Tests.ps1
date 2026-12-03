@@ -731,6 +731,33 @@ Describe 'Pending PR updates and exact-content comparison' -Tag Unit {
       $Script:Task.Logs.Message | Should -Contain "Dropped the commits of PR #42 that repeated the branch content, from $($Script:HeadSha) to ${ChangedSha}"
     }
 
+    It 'drops the repeats when GitHub answers the commit list as one object' {
+      # A JSON array reaches the caller as a single object, so wrapping the request in @() would hide
+      # every commit behind one nested element and the repeats would survive unnoticed.
+      $ChangedSha = $Script:CommitHistory[0].parents[0].sha
+      $Script:CommitHistory = @(
+        New-TestBranchCommit -Sha $Script:HeadSha -Tree 'tree-1' -Parent $ChangedSha -Message 'New package: Vendor.Package version 2.0 (pending PR #42; 1111)'
+        New-TestBranchCommit -Sha $ChangedSha -Tree 'tree-1' -Parent (44).ToString('x40') -Message 'New package: Vendor.Package version 2.0 (pending PR #42; 2222)'
+        New-TestBranchCommit -Sha (44).ToString('x40') -Tree 'tree-0' -Parent (45).ToString('x40') -Message 'New package: Vendor.Package version 1.0'
+      )
+      Mock Invoke-GitHubApi -ModuleName WinGetPendingPackage {
+        if ("$Uri" -match '/pulls/\d+/commits') {
+          return , [object[]][System.Linq.Enumerable]::Reverse([object[]]@($Script:CommitHistory))
+        }
+        if ($Method -eq 'Patch') {
+          $Script:ReferencePatches.Add([pscustomobject]@{ Uri = "$Uri"; Body = $Body })
+          return $null
+        }
+        return @{ permissions = @{ push = $true } }
+      }
+      Mock Get-WinGetGitHubPullRequest -ModuleName WinGetPendingPackage { $Result = New-TestPendingPullRequest; $Result.head.sha = $ChangedSha; $Result }
+
+      Update-WinGetPendingPackagePullRequest @Script:Parameters
+
+      $Script:ReferencePatches | Should -HaveCount 1
+      $Script:ReferencePatches[0].Body.sha | Should -BeExactly $ChangedSha
+    }
+
     It 'keeps an empty commit a person made on purpose' {
       $ParentSha = $Script:CommitHistory[0].parents[0].sha
       $Script:CommitHistory = @(

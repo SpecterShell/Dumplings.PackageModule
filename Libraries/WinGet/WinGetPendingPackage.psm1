@@ -336,10 +336,13 @@ function Update-WinGetPendingPackagePullRequest {
   # The pull request states its own commits, oldest first: that is exactly the set a reviewer sees, and it
   # is a cheaper read than the whole branch history. They are collected newest first here.
   $EmptyCommitHistory = [System.Collections.Generic.List[object]]::new()
-  for ($EmptyCommitPage = 1; $true; $EmptyCommitPage++) {
-    $EmptyCommitBatch = @(Invoke-GitHubApi -Uri "https://api.github.com/repos/${RepoOwner}/${RepoName}/pulls/${Number}/commits?per_page=100&page=${EmptyCommitPage}" -ErrorAction Stop)
-    $EmptyCommitBatch | ForEach-Object { $EmptyCommitHistory.Insert(0, $_) }
-    if ($EmptyCommitBatch.Count -lt 100) { break }
+  for ($EmptyCommitPage = 1; $EmptyCommitPage -le 30; $EmptyCommitPage++) {
+    # A JSON array arrives as one pipeline object, so wrapping the call in @() would nest it and make the
+    # whole page look like a single commit without a tree. Assignment keeps the array itself, which
+    # foreach enumerates once for a one-commit and a many-commit answer alike.
+    $EmptyCommitResponse = Invoke-GitHubApi -Uri "https://api.github.com/repos/${RepoOwner}/${RepoName}/pulls/${Number}/commits?per_page=100&page=${EmptyCommitPage}" -ErrorAction Stop
+    $EmptyCommitResponse | ForEach-Object { $EmptyCommitHistory.Insert(0, $_) }
+    if ($EmptyCommitResponse.Count -lt 100) { break }
   }
   if ($EmptyCommitHistory.Count -ge 2 -and [string]$EmptyCommitHistory[0].sha -ceq $Reference.HeadSha) {
     # A commit changes nothing when it carries the tree of the commit before it, so the history is walked
@@ -369,11 +372,18 @@ function Update-WinGetPendingPackagePullRequest {
       $CleanedHead = $EmptyCommitTarget
     }
   }
-  if ($CleanedHead -cne $Reference.HeadSha) {
-    $Task.Log("Dropped the commits of PR #${Number} that repeated the branch content, from $($Reference.HeadSha) to ${CleanedHead}", 'Info')
-    $Reference.HeadSha = $CleanedHead
-  }
+  $PreviousHead = $Reference.HeadSha
+  $Reference.HeadSha = $CleanedHead
   $Current = Get-WinGetGitHubPullRequest -PullRequestNumber $Number -RepoOwner $RepoOwner -RepoName $RepoName
+  # A moved reference is reported by the pull request endpoint with a short delay, so the state read waits
+  # for the request to describe the commit the branch now points at instead of failing the run.
+  for ($HeadWaitCount = 0; $CleanedHead -cne $PreviousHead -and $Current.head.sha -cne $Reference.HeadSha -and $HeadWaitCount -lt 10; $HeadWaitCount++) {
+    Start-Sleep -Seconds 3
+    $Current = Get-WinGetGitHubPullRequest -PullRequestNumber $Number -RepoOwner $RepoOwner -RepoName $RepoName
+  }
+  if ($CleanedHead -cne $PreviousHead) {
+    $Task.Log("Dropped the commits of PR #${Number} that repeated the branch content, from ${PreviousHead} to ${CleanedHead}", 'Info')
+  }
   if ($Current.state -ne 'open' -or $Current.merged -or $Current.draft -or $Current.head.sha -cne $Reference.HeadSha -or $Current.head.ref -cne $Reference.RepoBranch -or $Current.head.repo.full_name -ine "$($Reference.RepoOwner)/$($Reference.RepoName)" -or $Current.user.login -ine $Reference.PullRequest.user.login -or $Current.base.ref -cne $Reference.PullRequest.base.ref -or $Current.base.repo.full_name -ine $Reference.PullRequest.base.repo.full_name) {
     throw "Referenced PR #${Number} changed or closed. Rerun before updating it."
   }
