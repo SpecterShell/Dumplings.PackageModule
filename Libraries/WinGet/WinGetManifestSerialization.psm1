@@ -16,6 +16,9 @@ $Script:WinGetBooleanFields = @(
 )
 $Script:WinGetDocumentIdentityFields = @('PackageIdentifier', 'PackageVersion', 'ManifestType', 'ManifestVersion')
 
+# The answer of every URL already tested in this run, so a bundle that repeats a host is asked once.
+$Script:WinGetManifestUrlDenied = @{}
+
 function ConvertTo-WinGetManifestScalarType {
   <#
   .SYNOPSIS
@@ -497,4 +500,347 @@ function ConvertTo-WinGetManifestYaml {
   }
 }
 
-Export-ModuleMember -Function ConvertTo-WinGetManifestScalarType, ConvertFrom-WinGetManifestDocumentContent, Get-WinGetManifestDocumentSet, Assert-WinGetManifestDocumentSet, ConvertTo-WinGetManifestModelFromDocumentSet, Read-WinGetManifest, ConvertFrom-WinGetManifestYaml, Format-WinGetManifest, ConvertTo-WinGetManifestDocumentSet, ConvertTo-WinGetManifestYaml
+function Get-WinGetManifestNoteReference {
+  <#
+  .SYNOPSIS
+    Resolve the reference content that occupies the same document slot as the content
+  .DESCRIPTION
+    A reference bundle states the same slots as the bundle it is compared with, but a slot such as an
+    absent installer manifest may be missing from either side. A missing or differently shaped
+    reference yields no reference, which leaves that document's content unchanged.
+  .PARAMETER Reference
+    Reference document or reference bundle.
+  .PARAMETER Key
+    Document slot to resolve.
+  .OUTPUTS
+    The reference content of the slot, or $null when the reference does not state it.
+  #>
+  param (
+    [Parameter(Mandatory)][AllowNull()][object]$Reference,
+    [Parameter(Mandatory)][AllowEmptyString()][string]$Key
+  )
+
+  if ($Reference -is [System.Collections.IDictionary] -and $Reference.Contains($Key)) { return $Reference[$Key] }
+  return $null
+}
+
+function Find-WinGetManifestFieldLine {
+  <#
+  .SYNOPSIS
+    Locate a top-level field line in manifest text
+  .DESCRIPTION
+    A top-level field line starts in column zero with a field name and a colon, so a comment line or
+    indented content never matches. One scan serves both the comment blocks that need the field they
+    precede and the callers that need the line of a known field.
+  .PARAMETER Lines
+    Document lines to search.
+  .PARAMETER Field
+    Field name to require. When omitted, the first top-level field line is returned.
+  .PARAMETER Start
+    Zero-based index of the first line to inspect.
+  .OUTPUTS
+    An object with the zero-based Index and the Name of the field line, or $null when no line matches.
+  #>
+  [OutputType([pscustomobject])]
+  param (
+    [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.IList]$Lines,
+    [string]$Field,
+    [int]$Start = 0
+  )
+
+  for ($Index = [Math]::Max($Start, 0); $Index -lt $Lines.Count; $Index++) {
+    if ([string]$Lines[$Index] -notmatch ($Field ? ('^' + [regex]::Escape($Field) + ':') : '^(?<Key>[A-Za-z][A-Za-z0-9]*):')) { continue }
+    return [pscustomobject]@{
+      PSTypeName = 'Dumplings.WinGet.ManifestFieldLine'
+      Index      = $Index
+      Name       = $Field ? $Field : $Matches['Key']
+    }
+  }
+}
+
+function Copy-WinGetManifestNote {
+  <#
+  .SYNOPSIS
+    Carry the comments of a reference manifest into the manifest that replaces it
+  .DESCRIPTION
+    A manifest document can carry comment lines that explain a field the package deliberately does
+    not state, such as the reason a ReleaseNotesUrl is missing. Comments are not data, so a document
+    generated from the manifest model cannot reproduce them, and replacing the published document
+    without them deletes the explanation.
+    Every comment block of the reference is re-inserted in front of the field it precedes. A block
+    whose field the content no longer states is placed in front of ManifestType, which ends every
+    document. A block the content already states is left alone, so the generated header is not
+    duplicated.
+    Both parameters accept one document or the raw multi-file bundle that Read-WinGetLocalManifests
+    and ConvertTo-WinGetManifestYaml produce. A bundle recurses into each document slot, so nested
+    document sets such as the locale documents keep the shape and order the bundle gave them.
+  .PARAMETER Reference
+    Raw content of the document being replaced, or a raw bundle of such documents.
+  .PARAMETER Content
+    Raw content of the document that replaces it, or a raw bundle of such documents.
+  .OUTPUTS
+    Raw content of the same shape as the content.
+  #>
+  [OutputType([string], [System.Collections.IDictionary])]
+  param (
+    [Parameter(Mandatory, Position = 0)][AllowNull()]$Reference,
+    [Parameter(Mandatory, Position = 1)][AllowNull()]$Content
+  )
+
+  # A bundle slot may be absent, such as the installer manifest of a package that pulls its payload.
+  if ($null -eq $Content) { return $null }
+
+  if ($Content -is [string]) {
+    $ReferenceText = [string]$Reference
+    if ([string]::IsNullOrWhiteSpace($ReferenceText) -or [string]::IsNullOrWhiteSpace($Content)) { return $Content }
+
+    $ReferenceLines = [string[]]($ReferenceText -split '\r?\n')
+    $Blocks = [System.Collections.Generic.List[object]]::new()
+    for ($Index = 0; $Index -lt $ReferenceLines.Count; $Index++) {
+      if ($ReferenceLines[$Index] -notmatch '^#') { continue }
+      # A run of consecutive comment lines is one block, and it belongs to the field that follows it.
+      $BlockLines = [System.Collections.Generic.List[string]]::new()
+      $BlockStart = $Index
+      while ($Index -lt $ReferenceLines.Count -and $ReferenceLines[$Index] -match '^#') {
+        $BlockLines.Add($ReferenceLines[$Index])
+        $Index++
+      }
+      $AnchorLine = Find-WinGetManifestFieldLine -Lines $ReferenceLines -Start $Index
+      $Blocks.Add([pscustomobject]@{
+          Text            = $BlockLines -join "`n"
+          Lines           = $BlockLines.ToArray()
+          Anchor          = $AnchorLine ? $AnchorLine.Name : $null
+          PrecededByBlank = $BlockStart -gt 0 -and [string]::IsNullOrWhiteSpace($ReferenceLines[$BlockStart - 1])
+          FollowedByBlank = $Index -lt $ReferenceLines.Count -and [string]::IsNullOrWhiteSpace($ReferenceLines[$Index])
+        })
+    }
+
+    # The comparison below ignores line endings, because a published document is read with the endings
+    # it was stored with while a generated document states its own.
+    $ContentNormalized = $Content -replace "`r`n", "`n"
+    $Lines = [System.Collections.Generic.List[string]]::new([string[]]($Content -split '\r?\n'))
+    foreach ($Block in $Blocks) {
+      # The content may state the block itself, which is how the generated header needs no insertion.
+      if ($ContentNormalized.Contains($Block.Text)) { continue }
+      # A block that names the fields it explains is a comment about them rather than about the line
+      # after it, so those names decide whether the document already carries the explanation. A field
+      # whose URL fails validation is written as a comment, and the reference block would then explain
+      # a value the document no longer states.
+      $NotedFields = [System.Collections.Generic.List[string]]::new()
+      foreach ($BlockLine in $Block.Lines) {
+        $NotedMatch = [regex]::Match($BlockLine, '^#[ \t]*(?<Field>[A-Za-z][A-Za-z0-9]*):')
+        if ($NotedMatch.Success) { $NotedFields.Add($NotedMatch.Groups['Field'].Value) }
+      }
+      if ($NotedFields.Count -eq 0 -and $Block.Anchor) { $NotedFields.Add($Block.Anchor) }
+      $ContentStatesNotes = $NotedFields.Count -gt 0
+      foreach ($NotedField in $NotedFields) {
+        if ($ContentNormalized -notmatch "(?m)^#[ \t]*$([regex]::Escape($NotedField)):") { $ContentStatesNotes = $false }
+      }
+      if ($ContentStatesNotes) { continue }
+
+      $AnchorLine = $Block.Anchor ? (Find-WinGetManifestFieldLine -Lines $Lines -Field $Block.Anchor) : $null
+      if (-not $AnchorLine) { $AnchorLine = Find-WinGetManifestFieldLine -Lines $Lines -Field 'ManifestType' }
+      $At = $AnchorLine ? $AnchorLine.Index : $Lines.Count
+
+      # The block keeps the spacing the reference gave it: the content states a blank line before the
+      # field while the reference places the block directly against the line it follows.
+      if (-not $Block.PrecededByBlank -and $At -gt 0 -and [string]::IsNullOrWhiteSpace($Lines[$At - 1])) {
+        $Lines.RemoveAt($At - 1)
+        $At--
+      }
+      foreach ($Line in $Block.Lines) {
+        $Lines.Insert($At, $Line)
+        $At++
+      }
+      if ($Block.FollowedByBlank) { $Lines.Insert($At, '') }
+    }
+    return ($Lines -join ($Content.Contains("`r`n") ? "`r`n" : "`n"))
+  }
+
+  if ($Content -isnot [System.Collections.IDictionary]) {
+    throw 'The manifest content is neither a document nor a bundle'
+  }
+  $Result = [ordered]@{}
+  foreach ($Key in $Content.Keys) {
+    $Value = $Content[$Key]
+    $DocumentReference = Get-WinGetManifestNoteReference -Reference $Reference -Key $Key
+    if ($Value -isnot [System.Collections.IDictionary]) {
+      $Result[$Key] = Copy-WinGetManifestNote -Reference $DocumentReference -Content $Value
+      continue
+    }
+    # A nested document set, such as the locale documents keyed by locale name.
+    $Documents = [ordered]@{}
+    foreach ($Name in $Value.Keys) {
+      $Documents[$Name] = Copy-WinGetManifestNote -Reference (Get-WinGetManifestNoteReference -Reference $DocumentReference -Key $Name) -Content $Value[$Name]
+    }
+    $Result[$Key] = $Documents
+  }
+  return $Result
+}
+function Test-WinGetManifestUrlDenied {
+  <#
+  .SYNOPSIS
+    Test whether a URL answers automated requests with a refusal
+  .DESCRIPTION
+    A publisher that hosts its help centre on a platform which blocks automated clients answers the
+    scanner winget-pkgs runs its URL validation with, so a link into that help centre fails validation
+    while the page is fine for a person. Only a help-centre path is considered: the publisher's own
+    pages answer automated clients, and a field whose URL validates must keep its value.
+  .PARAMETER Uri
+    The URL to test
+  .PARAMETER TimeoutSeconds
+    Operation timeout of the test request
+  .OUTPUTS
+    System.Boolean. True when the help centre refuses the request or the request cannot complete.
+  #>
+  [OutputType([bool])]
+  param (
+    [Parameter(Position = 0, Mandatory, HelpMessage = 'The URL to test')]
+    [AllowEmptyString()]
+    [string]$Uri,
+    [ValidateRange(1, 600)][int]$TimeoutSeconds = 15
+  )
+
+  if ([string]::IsNullOrWhiteSpace($Uri)) { return $false }
+  if ($Script:WinGetManifestUrlDenied.ContainsKey($Uri)) { return $Script:WinGetManifestUrlDenied[$Uri] }
+
+  $Denied = $false
+  $ParsedUri = $null
+  if ([uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$ParsedUri) -and $ParsedUri.AbsolutePath -match '^/hc/') {
+    try {
+      $null = Invoke-WebRequest -Uri $Uri -UserAgent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' -OperationTimeoutSeconds $TimeoutSeconds -MaximumRedirection 5 -ErrorAction Stop
+    } catch {
+      $Status = 0
+      $Response = $_.Exception.PSObject.Properties['Response'] ? $_.Exception.Response : $null
+      if ($Response -and $Response.PSObject.Properties['StatusCode'] -and $null -ne $Response.StatusCode) {
+        $Status = [int]$Response.StatusCode
+      }
+      # A help centre reports a refusal as 401 or 403, and a request that cannot complete is equally
+      # unverifiable, while any other status is a real answer the validator reports for itself.
+      $Denied = $Status -in @(0, 401, 403)
+    }
+  }
+
+  $Script:WinGetManifestUrlDenied[$Uri] = $Denied
+  return $Denied
+}
+
+function Set-WinGetManifestUrlComment {
+  <#
+  .SYNOPSIS
+    Keep a link the publisher's help centre serves as a comment
+  .DESCRIPTION
+    A locale document states the pages a person follows, and one of them can sit on a help centre
+    that refuses automated requests, which fails winget-pkgs URL validation. Dropping the field loses
+    the only statement of where the notes or the documentation live, so the field is written as a
+    comment with the reason instead: the manifest keeps the link for a reader and states no URL that
+    validation rejects.
+    The installer document is never touched, because its URLs are the package itself.
+  .PARAMETER Content
+    Raw content of a document, or the raw multi-file bundle that ConvertTo-WinGetManifestYaml produces
+  .PARAMETER TimeoutSeconds
+    Operation timeout of each test request
+  .OUTPUTS
+    Raw content of the same shape as the content.
+  #>
+  [OutputType([string], [System.Collections.IDictionary])]
+  param (
+    [Parameter(Mandatory, Position = 0)][AllowNull()]$Content,
+    [ValidateRange(1, 600)][int]$TimeoutSeconds = 15
+  )
+
+  if ($null -eq $Content) { return $Content }
+  if ($Content -is [string]) {
+    return (Set-WinGetManifestDocumentUrlComment -Content $Content -TimeoutSeconds $TimeoutSeconds)
+  }
+  if ($Content -isnot [System.Collections.IDictionary]) {
+    throw 'The manifest content is neither a document nor a bundle'
+  }
+
+  $Result = [ordered]@{}
+  # A loop statement rather than a pipeline, because 'continue' inside a pipeline scriptblock leaves the
+  # calling scope instead of moving to the next key.
+  foreach ($Key in $Content.Keys) {
+    $Value = $Content[$Key]
+    if ($Key -ceq 'Locale' -and $Value -is [System.Collections.IDictionary]) {
+      $Locales = [ordered]@{}
+      foreach ($Name in $Value.Keys) {
+        $Locales[$Name] = Set-WinGetManifestDocumentUrlComment -Content ([string]$Value[$Name]) -TimeoutSeconds $TimeoutSeconds
+      }
+      $Result[$Key] = $Locales
+      continue
+    }
+    $Result[$Key] = $Value
+  }
+  return $Result
+}
+
+function Set-WinGetManifestDocumentUrlComment {
+  <#
+  .SYNOPSIS
+    Write the help-centre links of one locale document as comments
+  .PARAMETER Content
+    Raw content of one documented manifest
+  .PARAMETER TimeoutSeconds
+    Operation timeout of each test request
+  #>
+  [OutputType([string])]
+  param (
+    [Parameter(Mandatory)][AllowEmptyString()][string]$Content,
+    [ValidateRange(1, 600)][int]$TimeoutSeconds = 15
+  )
+
+  if ([string]::IsNullOrWhiteSpace($Content)) { return $Content }
+  # Only a locale document states the links a reader follows.
+  if ($Content -notmatch '(?m)^ManifestType:\s*(?:locale|defaultLocale)\s*$') { return $Content }
+
+  $Lines = [System.Collections.Generic.List[string]]::new([string[]]($Content -split '\r?\n'))
+  # The lines are rewritten back to front so an insertion never moves the index of a line that is
+  # still to be read.
+  for ($Index = $Lines.Count - 1; $Index -ge 0; $Index--) {
+    $FieldMatch = [regex]::Match($Lines[$Index], '^(?<Field>[A-Za-z][A-Za-z0-9]*):(?:\s*(?<Value>\S.*))?$')
+    if (-not $FieldMatch.Success) { continue }
+    $Field = $FieldMatch.Groups['Field'].Value
+
+    if ($Field -ceq 'Documentations') {
+      # A document set is written one entry per line below the field, so the block runs until the
+      # next line that starts a field of its own.
+      $BlockEnd = $Index
+      for ($Next = $Index + 1; $Next -lt $Lines.Count; $Next++) {
+        if ($Lines[$Next] -match '^-' -or $Lines[$Next] -match '^\s') {
+          $BlockEnd = $Next
+          continue
+        }
+        break
+      }
+      $Block = @($Lines[$Index..$BlockEnd])
+      $BlockedUrl = @(
+        $Block | ForEach-Object -Process {
+          $UrlMatch = [regex]::Match($_, '^\s*-?\s*DocumentUrl:\s*(?<Value>\S.*)$')
+          if ($UrlMatch.Success -and (Test-WinGetManifestUrlDenied -Uri $UrlMatch.Groups['Value'].Value.Trim() -TimeoutSeconds $TimeoutSeconds)) { $UrlMatch.Groups['Value'].Value.Trim() }
+        }
+      )
+      if ($BlockedUrl.Count -gt 0) {
+        $Lines.RemoveRange($Index, $Block.Count)
+        $Insert = [System.Collections.Generic.List[string]]::new()
+        $Insert.Add(("# {0} does not answer automated requests, so this block is commented out." -f ([uri]$BlockedUrl[0]).Host))
+        $Block | ForEach-Object -Process { $Insert.Add(("# " + $_).TrimEnd()) }
+        $Lines.InsertRange($Index, $Insert)
+      }
+      continue
+    }
+
+    if (
+      # The fields whose value is a page a reader follows. A help centre that refuses automated requests
+      # makes one of them fail winget-pkgs URL validation, so the value is written as a comment instead.
+      # An installer URL is the package itself and is never considered.
+      @('PackageUrl', 'PublisherUrl', 'PublisherSupportUrl', 'PrivacyUrl', 'LicenseUrl', 'CopyrightUrl', 'ReleaseNotesUrl', 'PurchaseUrl') -cnotcontains $Field) { continue }
+    $Value = $FieldMatch.Groups['Value'].Success ? $FieldMatch.Groups['Value'].Value.Trim() : ''
+    if (-not (Test-WinGetManifestUrlDenied -Uri $Value -TimeoutSeconds $TimeoutSeconds)) { continue }
+    $Note = "# $(([uri]$Value).Host) does not answer automated requests, so this URL is commented out."
+    $Lines[$Index] = "# $Field`: $Value"
+    $Lines.Insert($Index, $Note)
+  }
+  return ($Lines -join ($Content.Contains("`r`n") ? "`r`n" : "`n"))
+}
+Export-ModuleMember -Function ConvertTo-WinGetManifestScalarType, ConvertFrom-WinGetManifestDocumentContent, Get-WinGetManifestDocumentSet, Assert-WinGetManifestDocumentSet, ConvertTo-WinGetManifestModelFromDocumentSet, Read-WinGetManifest, ConvertFrom-WinGetManifestYaml, Format-WinGetManifest, ConvertTo-WinGetManifestDocumentSet, ConvertTo-WinGetManifestYaml, Copy-WinGetManifestNote, Test-WinGetManifestUrlDenied, Set-WinGetManifestUrlComment

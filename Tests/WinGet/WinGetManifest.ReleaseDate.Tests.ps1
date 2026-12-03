@@ -95,3 +95,36 @@ Describe 'Get-WinGetInstallerReleaseDate' -Tag Unit {
     }
   }
 }
+
+Describe 'Dating an inherited copyright statement' -Tag Unit {
+  InModuleScope WinGetManifestUpdate {
+    It 'dates an inherited statement to the release being written rather than to the current year' {
+      $Old = @([ordered]@{ PackageIdentifier = 'Example.Package'; PackageVersion = '4.280.1.1002'; PackageLocale = 'es'; Copyright = '© 2011 hasta 2021 Example'; ManifestType = 'locale'; ManifestVersion = '1.28.0' })
+
+      $Result = @(Update-WinGetLocaleManifest -OldLocaleManifests $Old -PackageVersion '4.80.0.1060' -ReleaseYear 2019 -Logger {})
+
+      $Result[0].Copyright | Should -Be '© 2011 hasta 2019 Example'
+    }
+
+    It 'dates an inherited statement to the current year when the release year is unknown' {
+      $Old = @([ordered]@{ PackageIdentifier = 'Example.Package'; PackageVersion = '4.280.1.1002'; PackageLocale = 'es'; Copyright = '© 2011 hasta 2021 Example'; ManifestType = 'locale'; ManifestVersion = '1.28.0' })
+
+      $Result = @(Update-WinGetLocaleManifest -OldLocaleManifests $Old -PackageVersion '5.0.0.0' -Logger {})
+
+      $Result[0].Copyright | Should -Be "© 2011 hasta $((Get-Date).Year) Example"
+    }
+
+    It 'leaves the statement a locale supplies alone' {
+      $Old = @([ordered]@{ PackageIdentifier = 'Example.Package'; PackageVersion = '4.280.1.1002'; PackageLocale = 'es'; Copyright = '© 2011 hasta 2021 Example'; ManifestType = 'locale'; ManifestVersion = '1.28.0' })
+
+      $Result = @(Update-WinGetLocaleManifest -OldLocaleManifests $Old -LocaleEntries @([ordered]@{ Key = 'Copyright'; Value = '© 2011 hasta 2019 Example' }) -PackageVersion '4.80.0.1060' -ReleaseYear 2019 -Logger {})
+
+      $Result[0].Copyright | Should -Be '© 2011 hasta 2019 Example'
+    }
+
+    It 'reads the release year of the submission from the installer entries it writes' {
+      Mock Update-WinGetInstallerManifestInstallers { @([ordered]@{ Architecture = 'x64'; InstallerType = 'exe'; InstallerUrl = 'https://example.test/app.exe'; InstallerSha256 = 'A' * 64; ReleaseDate = '2019-05-08' }) }
+      (Update-WinGetManifest -Manifest (New-WinGetManifestModel -PackageIdentifier 'Example.Package' -PackageVersion '4.280.1.1002' -ManifestVersion '1.28.0' -InstallerDefaults ([ordered]@{}) -Installers @([ordered]@{ Architecture = 'x64'; InstallerType = 'exe'; InstallerUrl = 'https://example.test/app.exe'; InstallerSha256 = 'A' * 64 }) -DefaultLocalization ([ordered]@{ PackageLocale = 'en-US'; Publisher = 'Example'; PackageName = 'Example'; License = 'MIT'; ShortDescription = 'Example.'; Copyright = '© 2011 through 2021 Example' })) -PackageVersion '4.80.0.1060' -InstallerEntries @([ordered]@{ Architecture = 'x64' }) -Logger {}).DefaultLocalization.Copyright | Should -Be '© 2011 through 2019 Example'
+    }
+  }
+}

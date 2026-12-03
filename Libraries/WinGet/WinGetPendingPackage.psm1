@@ -59,6 +59,11 @@ function Get-WinGetPendingPackageReference {
   .PARAMETER PublishedPackageVersion
     Latest published version for existing-package updates. Candidates must be
     newer. A complete removal of one older published version is allowed.
+  .PARAMETER SubmittedPackageVersion
+    Version this submission writes. A PR that adds exactly this version is a
+    candidate even when it sorts below the published version, because adding a
+    build the publisher no longer serves is a delivery of its own, and the PR
+    that already delivers it is the one the submission updates in place.
   .PARAMETER AllowMissing
     Return no reference when no eligible PR exists, preserving normal submission.
   .OUTPUTS
@@ -74,6 +79,7 @@ function Get-WinGetPendingPackageReference {
     [Parameter(Mandatory)][string]$RootPath,
     [ValidateRange(1, 100)][int]$SearchLimit = 30,
     [string]$PublishedPackageVersion,
+    [string]$SubmittedPackageVersion,
     [switch]$AllowMissing
   )
 
@@ -86,6 +92,7 @@ function Get-WinGetPendingPackageReference {
   $FilePattern = '^' + [regex]::Escape($Prefix) + '/(?<Version>[^/]+)/' + [regex]::Escape($PackageIdentifier) + '(?:\.installer|\.locale\.[A-Za-z0-9-]+)?\.yaml$'
   $Seen = [Collections.Generic.HashSet[int]]::new()
   $Best = $null
+  $BestSubmitted = $null
 
   foreach ($User in $TrustedAuthors) {
     $Search = Find-WinGetGitHubPullRequest -Query "is:pr is:open repo:${RepoOwner}/${RepoName} author:${User} `"${PackageIdentifier}`" in:title sort:updated-desc" -MaximumResults $SearchLimit
@@ -127,9 +134,15 @@ function Get-WinGetPendingPackageReference {
           } else { throw 'The PR is not a supported single-package manifest addition.' }
         }
         if ($Paths.Count -lt 3) { throw 'The PR does not add a complete manifest set.' }
-        if ($PublishedPackageVersion -and [WinGetVersion]$Version -le [WinGetVersion]$PublishedPackageVersion) {
-          $Task.Log("Skipping PR reference #$($Item.number): Version '${Version}' does not sort above published version '${PublishedPackageVersion}' under WinGet version ordering.", 'Warning')
-          continue
+        # A PR that adds the version this submission writes is the PR being rewritten, so it stays a
+        # candidate even when that version sorts below the published one, which is how a build the
+        # publisher no longer serves is delivered beside the versions that followed it.
+        $IsSubmittedVersion = $SubmittedPackageVersion -and ([WinGetVersion]$Version).CompareTo([WinGetVersion]$SubmittedPackageVersion) -eq 0
+        if ($PublishedPackageVersion -and -not $IsSubmittedVersion) {
+          if ([WinGetVersion]$Version -le [WinGetVersion]$PublishedPackageVersion) {
+            $Task.Log("Skipping PR reference #$($Item.number): Version '${Version}' does not sort above published version '${PublishedPackageVersion}' under WinGet version ordering.", 'Warning')
+            continue
+          }
         }
         if ($RemovedPaths.Count) {
           if ([WinGetVersion]$RemovedVersion -gt [WinGetVersion]$PublishedPackageVersion -or [WinGetVersion]$RemovedVersion -ge [WinGetVersion]$Version) { throw 'The removed version is not an older published version.' }
@@ -165,6 +178,9 @@ function Get-WinGetPendingPackageReference {
           RemovedPaths          = [string[]]@($RemovedPaths)
           RemovedPackageVersion = $RemovedVersion
         }
+        # The PR that adds the version this submission writes is the one to rewrite, so it wins over a
+        # higher pending version another PR may state.
+        if ($IsSubmittedVersion) { $BestSubmitted = $Reference }
         $Comparison = if ($Best) { ([WinGetVersion]$Version).CompareTo([WinGetVersion]$Best.PackageVersion) } else { 1 }
         if ($Comparison -gt 0 -or ($Comparison -eq 0 -and ([datetimeoffset]$PullRequest.updated_at -gt [datetimeoffset]$Best.PullRequest.updated_at -or ($PullRequest.updated_at -eq $Best.PullRequest.updated_at -and $PullRequest.number -gt $Best.PullRequest.number)))) {
           $Best = $Reference
@@ -174,6 +190,7 @@ function Get-WinGetPendingPackageReference {
       }
     }
   }
+  if ($BestSubmitted) { $Best = $BestSubmitted }
   if (-not $Best -and -not $AllowMissing) { throw "No trusted open PR provides a valid single-version addition for ${PackageIdentifier}." }
   return $Best
 }
@@ -201,11 +218,12 @@ function Test-WinGetPendingPackageContentEquality {
     [Parameter(Mandatory)][string]$RootPath
   )
   $Identifier = $Reference.Manifest.PackageIdentifier
-  $OldPrefix = Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $Reference.PackageVersion -RootPath $RootPath
-  $NewPrefix = Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $PackageVersion -RootPath $RootPath
-  $OldFiles = @(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Reference.Content -PackageIdentifier $Identifier -Prefix $OldPrefix)
-  $NewFiles = @(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Content -PackageIdentifier $Identifier -Prefix $NewPrefix)
-  return Test-ObjectValueEqual -Left @($OldFiles | Sort-Object path) -Right @($NewFiles | Sort-Object path)
+  # The documents are compared by path, because the two bundles enumerate their locales in a
+  # different order: a published set is stored alphabetically while a generated one states the default
+  # locale first. A dictionary has no property for the pipeline to sort by, so the key is read through
+  # a script block; sorting by a missing property would silently compare the bundles in their own
+  # order and report every identical pair as a change.
+  return Test-ObjectValueEqual -Left @(@(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Reference.Content -PackageIdentifier $Identifier -Prefix (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $Reference.PackageVersion -RootPath $RootPath)) | Sort-Object -Property { $_.path }) -Right @(@(ConvertTo-WinGetGitHubManifestFileAddition -Manifest $Content -PackageIdentifier $Identifier -Prefix (Get-WinGetGitHubPackagePath -PackageIdentifier $Identifier -PackageVersion $PackageVersion -RootPath $RootPath)) | Sort-Object -Property { $_.path })
 }
 
 function Get-WinGetPendingPackageAuthorToken {
