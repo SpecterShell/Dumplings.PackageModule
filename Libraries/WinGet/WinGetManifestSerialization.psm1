@@ -497,4 +497,165 @@ function ConvertTo-WinGetManifestYaml {
   }
 }
 
-Export-ModuleMember -Function ConvertTo-WinGetManifestScalarType, ConvertFrom-WinGetManifestDocumentContent, Get-WinGetManifestDocumentSet, Assert-WinGetManifestDocumentSet, ConvertTo-WinGetManifestModelFromDocumentSet, Read-WinGetManifest, ConvertFrom-WinGetManifestYaml, Format-WinGetManifest, ConvertTo-WinGetManifestDocumentSet, ConvertTo-WinGetManifestYaml
+function Get-WinGetManifestNoteReference {
+  <#
+  .SYNOPSIS
+    Resolve the reference content that occupies the same document slot as the content
+  .DESCRIPTION
+    A reference bundle states the same slots as the bundle it is compared with, but a slot such as an
+    absent installer manifest may be missing from either side. A missing or differently shaped
+    reference yields no reference, which leaves that document's content unchanged.
+  .PARAMETER Reference
+    Reference document or reference bundle.
+  .PARAMETER Key
+    Document slot to resolve.
+  .OUTPUTS
+    The reference content of the slot, or $null when the reference does not state it.
+  #>
+  param (
+    [Parameter(Mandatory)][AllowNull()][object]$Reference,
+    [Parameter(Mandatory)][AllowEmptyString()][string]$Key
+  )
+
+  if ($Reference -is [System.Collections.IDictionary] -and $Reference.Contains($Key)) { return $Reference[$Key] }
+  return $null
+}
+
+function Find-WinGetManifestFieldLine {
+  <#
+  .SYNOPSIS
+    Locate a top-level field line in manifest text
+  .DESCRIPTION
+    A top-level field line starts in column zero with a field name and a colon, so a comment line or
+    indented content never matches. One scan serves both the comment blocks that need the field they
+    precede and the callers that need the line of a known field.
+  .PARAMETER Lines
+    Document lines to search.
+  .PARAMETER Field
+    Field name to require. When omitted, the first top-level field line is returned.
+  .PARAMETER Start
+    Zero-based index of the first line to inspect.
+  .OUTPUTS
+    An object with the zero-based Index and the Name of the field line, or $null when no line matches.
+  #>
+  [OutputType([pscustomobject])]
+  param (
+    [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.IList]$Lines,
+    [string]$Field,
+    [int]$Start = 0
+  )
+
+  for ($Index = [Math]::Max($Start, 0); $Index -lt $Lines.Count; $Index++) {
+    if ([string]$Lines[$Index] -notmatch ($Field ? ('^' + [regex]::Escape($Field) + ':') : '^(?<Key>[A-Za-z][A-Za-z0-9]*):')) { continue }
+    return [pscustomobject]@{
+      PSTypeName = 'Dumplings.WinGet.ManifestFieldLine'
+      Index      = $Index
+      Name       = $Field ? $Field : $Matches['Key']
+    }
+  }
+}
+
+function Copy-WinGetManifestNote {
+  <#
+  .SYNOPSIS
+    Carry the comments of a reference manifest into the manifest that replaces it
+  .DESCRIPTION
+    A manifest document can carry comment lines that explain a field the package deliberately does
+    not state, such as the reason a ReleaseNotesUrl is missing. Comments are not data, so a document
+    generated from the manifest model cannot reproduce them, and replacing the published document
+    without them deletes the explanation.
+    Every comment block of the reference is re-inserted in front of the field it precedes. A block
+    whose field the content no longer states is placed in front of ManifestType, which ends every
+    document. A block the content already states is left alone, so the generated header is not
+    duplicated.
+    Both parameters accept one document or the raw multi-file bundle that Read-WinGetLocalManifests
+    and ConvertTo-WinGetManifestYaml produce. A bundle recurses into each document slot, so nested
+    document sets such as the locale documents keep the shape and order the bundle gave them.
+  .PARAMETER Reference
+    Raw content of the document being replaced, or a raw bundle of such documents.
+  .PARAMETER Content
+    Raw content of the document that replaces it, or a raw bundle of such documents.
+  .OUTPUTS
+    Raw content of the same shape as the content.
+  #>
+  [OutputType([string], [System.Collections.IDictionary])]
+  param (
+    [Parameter(Mandatory, Position = 0)][AllowNull()]$Reference,
+    [Parameter(Mandatory, Position = 1)][AllowNull()]$Content
+  )
+
+  # A bundle slot may be absent, such as the installer manifest of a package that pulls its payload.
+  if ($null -eq $Content) { return $null }
+
+  if ($Content -is [string]) {
+    $ReferenceText = [string]$Reference
+    if ([string]::IsNullOrWhiteSpace($ReferenceText) -or [string]::IsNullOrWhiteSpace($Content)) { return $Content }
+
+    $ReferenceLines = [string[]]($ReferenceText -split '\r?\n')
+    $Blocks = [System.Collections.Generic.List[object]]::new()
+    for ($Index = 0; $Index -lt $ReferenceLines.Count; $Index++) {
+      if ($ReferenceLines[$Index] -notmatch '^#') { continue }
+      # A run of consecutive comment lines is one block, and it belongs to the field that follows it.
+      $BlockLines = [System.Collections.Generic.List[string]]::new()
+      $BlockStart = $Index
+      while ($Index -lt $ReferenceLines.Count -and $ReferenceLines[$Index] -match '^#') {
+        $BlockLines.Add($ReferenceLines[$Index])
+        $Index++
+      }
+      $AnchorLine = Find-WinGetManifestFieldLine -Lines $ReferenceLines -Start $Index
+      $Blocks.Add([pscustomobject]@{
+          Text            = $BlockLines -join "`n"
+          Lines           = $BlockLines.ToArray()
+          Anchor          = $AnchorLine ? $AnchorLine.Name : $null
+          PrecededByBlank = $BlockStart -gt 0 -and [string]::IsNullOrWhiteSpace($ReferenceLines[$BlockStart - 1])
+          FollowedByBlank = $Index -lt $ReferenceLines.Count -and [string]::IsNullOrWhiteSpace($ReferenceLines[$Index])
+        })
+    }
+
+    $Lines = [System.Collections.Generic.List[string]]::new([string[]]($Content -split '\r?\n'))
+    foreach ($Block in $Blocks) {
+      # The content may state the block itself, which is how the generated header needs no insertion.
+      # The comparison ignores line endings, because a published document is read with the endings it
+      # was stored with while a generated document states its own.
+      if (($Content -replace "`r`n", "`n").Contains($Block.Text)) { continue }
+
+      $AnchorLine = $Block.Anchor ? (Find-WinGetManifestFieldLine -Lines $Lines -Field $Block.Anchor) : $null
+      if (-not $AnchorLine) { $AnchorLine = Find-WinGetManifestFieldLine -Lines $Lines -Field 'ManifestType' }
+      $At = $AnchorLine ? $AnchorLine.Index : $Lines.Count
+
+      # The block keeps the spacing the reference gave it: the content states a blank line before the
+      # field while the reference places the block directly against the line it follows.
+      if (-not $Block.PrecededByBlank -and $At -gt 0 -and [string]::IsNullOrWhiteSpace($Lines[$At - 1])) {
+        $Lines.RemoveAt($At - 1)
+        $At--
+      }
+      foreach ($Line in $Block.Lines) {
+        $Lines.Insert($At, $Line)
+        $At++
+      }
+      if ($Block.FollowedByBlank) { $Lines.Insert($At, '') }
+    }
+    return ($Lines -join ($Content.Contains("`r`n") ? "`r`n" : "`n"))
+  }
+
+  if ($Content -isnot [System.Collections.IDictionary]) {
+    throw 'The manifest content is neither a document nor a bundle'
+  }
+  $Result = [ordered]@{}
+  foreach ($Key in $Content.Keys) {
+    $Value = $Content[$Key]
+    $DocumentReference = Get-WinGetManifestNoteReference -Reference $Reference -Key $Key
+    if ($Value -isnot [System.Collections.IDictionary]) {
+      $Result[$Key] = Copy-WinGetManifestNote -Reference $DocumentReference -Content $Value
+      continue
+    }
+    # A nested document set, such as the locale documents keyed by locale name.
+    $Documents = [ordered]@{}
+    foreach ($Name in $Value.Keys) {
+      $Documents[$Name] = Copy-WinGetManifestNote -Reference (Get-WinGetManifestNoteReference -Reference $DocumentReference -Key $Name) -Content $Value[$Name]
+    }
+    $Result[$Key] = $Documents
+  }
+  return $Result
+}
+Export-ModuleMember -Function ConvertTo-WinGetManifestScalarType, ConvertFrom-WinGetManifestDocumentContent, Get-WinGetManifestDocumentSet, Assert-WinGetManifestDocumentSet, ConvertTo-WinGetManifestModelFromDocumentSet, Read-WinGetManifest, ConvertFrom-WinGetManifestYaml, Format-WinGetManifest, ConvertTo-WinGetManifestDocumentSet, ConvertTo-WinGetManifestYaml, Copy-WinGetManifestNote

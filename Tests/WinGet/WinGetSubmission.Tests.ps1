@@ -42,6 +42,30 @@ BeforeAll {
       previous_filename = $PreviousFileName
     }
   }
+
+  # A body names each reference on a line of its own, while a title is one line where a reference sits
+  # beside other text, so the same expectation needs two match modes that are each strict for its text.
+  function Test-TestIssueReference {
+    param (
+      [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
+      [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Reference,
+      [ValidateSet('Anywhere', 'OwnLine')][string]$Placement = 'Anywhere'
+    )
+
+    $Line = $Text -split '\r?\n'
+    foreach ($Item in $Reference) {
+      # Exactly once: a missing reference leaves the issue unresolved, and a repeated one names it twice.
+      $Named = @([regex]::Matches($Text, [regex]::Escape($Item))).Count -eq 1
+      if ($Placement -eq 'OwnLine') {
+        $Named = @($Line -eq $Item).Count -eq 1
+      }
+      if (-not $Named) {
+        return $false
+      }
+    }
+
+    return $true
+  }
 }
 
 Describe 'Get-WinGetPullRequestConflictInfo' -Tag Unit {
@@ -284,6 +308,11 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
   BeforeAll {
     $Script:SavedPreference = Get-Variable -Name DumplingsPreference -Scope Global -ErrorAction Ignore
     $Script:SavedOutput = Get-Variable -Name DumplingsOutput -Scope Global -ErrorAction Ignore
+    # Which issues a task resolves is arbitrary, so the fixture below is the only place that names them: it
+    # keeps the free-form shape a task writes, with both separators and trailing padding, and every
+    # expectation parses that same setting instead of repeating the numbers.
+    $Script:ResolveIssues = '91, 92;93  '
+    $Script:ResolveIssue = ($Script:ResolveIssues -split '[,;\s]+' | Where-Object -FilterScript { $_ })[0]
   }
 
   BeforeEach {
@@ -310,6 +339,8 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     # Isolate the submission orchestration from source reads, parsing, validation,
     # and GitHub writes. The real comparison helper still exercises its retries.
     Mock Get-WinGetLocalRepoPath -ModuleName WinGetSubmission { $null }
+    Mock Get-WinGetGitHubSubmissionCommit -ModuleName WinGetSubmission { $null }
+    Mock Get-WinGetGitHubManifestVersionCommit -ModuleName WinGetSubmission { $null }
     Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { @{ object = @{ sha = 'a' * 40 } } }
     Mock Get-WinGetGitHubPackageVersion -ModuleName WinGetSubmission { '1.0' }
     Mock Get-WinGetGitHubApiTokenUser -ModuleName WinGetSubmission { @{ login = 'DumplingsBot' } }
@@ -325,6 +356,7 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     Mock Get-WinGetGitHubComparison -ModuleName WinGetSubmission { @{ files = @($Script:CandidateChange) } }
     Mock Get-WinGetGitHubPullRequestFile -ModuleName WinGetSubmission { $Script:CandidateChange }
     Mock Invoke-WinGetSubmissionCandidateBranchCleanup -ModuleName WinGetSubmission {}
+    Mock Get-WinGetGitHubPullRequestForHead -ModuleName WinGetSubmission { @() }
     Mock New-WinGetGitHubPullRequest -ModuleName WinGetSubmission {
       @{ number = 43; title = 'New version: Vendor.Package version 2.0'; html_url = 'https://example.test/pr/43' }
     }
@@ -560,9 +592,9 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     Should -Invoke Get-WinGetGitHubComparison -ModuleName WinGetSubmission -Exactly 6
     Should -Invoke New-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 1
     Should -Invoke Invoke-WinGetSubmissionCandidateBranchCleanup -ModuleName WinGetSubmission -Exactly 0
-    $Warnings = @($Script:SubmissionTask.Logs.Where({ $_.Level -eq 'Warning' }))
+    $Warnings = @($Script:SubmissionTask.Logs.Where({ $_.Level -eq 'Warning' -and $_.Message -like '*Failed to compare the candidate changes*' }))
     $Warnings | Should -HaveCount 1
-    $Warnings[0].Message | Should -BeLike '*Failed to compare the candidate changes*GitHub temporarily unavailable*'
+    $Warnings[0].Message | Should -BeLike '*GitHub temporarily unavailable*'
     $Warnings[0].Message | Should -BeLike '*continue without empty-change or exact duplicate pull-request checks*'
   }
 
@@ -608,10 +640,78 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
 
     Should -Invoke New-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 1
     Should -Invoke Close-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { $PullRequestNumber -eq 42 }
-    $Script:SubmissionTask.Logs.Where({ $_.Level -eq 'Warning' }).Message | Should -BeLike '*Normal replacement submission will continue*PR files temporarily unavailable*'
+    $Script:SubmissionTask.Logs.Where({ $_.Level -eq 'Warning' -and $_.Message -like '*PR files temporarily unavailable*' }).Message | Should -BeLike '*Normal replacement submission will continue*'
   }
 
-  It 'still throws a PR creation failure and leaves existing PRs open' {
+  It 'names the resolved issues in the body and in the title when the merge does not keep the body' {
+    $Global:DumplingsPreference.WinGetResolveIssues = $Script:ResolveIssues
+    $Script:ExpectedReferences = @(New-WinGetGitHubIssueReference -IssueNumber $Script:ResolveIssues)
+    Mock Get-WinGetGitHubIssueReferencePlace -ModuleName WinGetSubmission { @('Body', 'Title') }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke New-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter {
+      # Every given issue is named once in the body, one reference per line, and once in the title,
+      # because a repository that squashes with the title as its only commit message reads the title.
+      (Test-TestIssueReference -Text $Body -Reference $Script:ExpectedReferences -Placement OwnLine) -and
+      (Test-TestIssueReference -Text $Title -Reference $Script:ExpectedReferences)
+    }
+  }
+
+  It 'accepts the issue links that a task setting or a command line carries' {
+    # A caller copies the link GitHub shows: a bare number, a qualified reference, or the issue URL.
+    $Script:ResolveIssues = '92, octo-org/octo-repo#100, https://github.com/octo-org/octo-repo/issues/7'
+    $Global:DumplingsPreference.WinGetResolveIssues = $Script:ResolveIssues
+    $Script:ExpectedReferences = @(New-WinGetGitHubIssueReference -IssueNumber $Script:ResolveIssues)
+    Mock Get-WinGetGitHubIssueReferencePlace -ModuleName WinGetSubmission { @('Body', 'Title') }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    $Script:ExpectedReferences.Count | Should -Be 3
+    Should -Invoke New-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter {
+      (Test-TestIssueReference -Text $Body -Reference $Script:ExpectedReferences -Placement OwnLine) -and
+      (Test-TestIssueReference -Text $Title -Reference $Script:ExpectedReferences)
+    }
+  }
+
+  It 'keeps the title free of resolved issues when the merge keeps the body' {
+    $Script:ExpectedReferences = @(New-WinGetGitHubIssueReference -IssueNumber $Script:ResolveIssue)
+    $Global:DumplingsPreference.WinGetResolveIssues = $Script:ResolveIssue
+    Mock Get-WinGetGitHubIssueReferencePlace -ModuleName WinGetSubmission { @('Body') }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke New-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter {
+      (Test-TestIssueReference -Text $Body -Reference $Script:ExpectedReferences) -and
+      -not (Test-TestIssueReference -Text $Title -Reference $Script:ExpectedReferences)
+    }
+  }
+
+  It 'names the resolved issues in the title when the merge settings cannot be read' {
+    $Script:ExpectedReferences = @(New-WinGetGitHubIssueReference -IssueNumber $Script:ResolveIssue)
+    $Global:DumplingsPreference.WinGetResolveIssues = $Script:ResolveIssue
+    Mock Get-WinGetGitHubIssueReferencePlace -ModuleName WinGetSubmission { throw 'Resource not accessible by integration' }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke New-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter {
+      Test-TestIssueReference -Text $Title -Reference $Script:ExpectedReferences
+    }
+    @($Script:SubmissionTask.Logs.Where({ $_.Level -eq 'Warning' -and $_.Message -like '*writes a merge commit*' })).Count | Should -Be 1
+  }
+
+  It 'keeps the pull request free of resolved issues when none are given' {
+    $Script:SubmissionTask.Config.WinGetResolveIssues = @()
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke New-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter {
+      # No reference in any form GitHub reads may appear when the task resolves no issue.
+      @(Select-WinGetGitHubIssueReference -Text $Body).Count -eq 0 -and @(Select-WinGetGitHubIssueReference -Text $Title).Count -eq 0
+    }
+  }
+
+  It 'still throws a PR creation failure, leaves existing PRs open, and removes the unused branch' {
     Mock Get-WinGetGitHubComparison -ModuleName WinGetSubmission { throw 'comparison failed' }
     Mock Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission { @{ items = @($Script:ExistingPullRequest) } }
     Mock New-WinGetGitHubPullRequest -ModuleName WinGetSubmission { throw 'PR creation failed' }
@@ -619,6 +719,139 @@ Describe 'Send-WinGetManifest comparison failure policy' -Tag Unit {
     { Send-WinGetManifest -Task $Script:SubmissionTask } | Should -Throw '*PR creation failed*'
 
     Should -Invoke Close-WinGetGitHubPullRequest -ModuleName WinGetSubmission -Exactly 0
+    Should -Invoke Get-WinGetGitHubPullRequestForHead -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter {
+      $HeadOwner -eq 'DumplingsBot' -and $HeadBranch -like 'Vendor.Package-2.0-*' -and $RepoOwner -eq 'microsoft' -and $RepoName -eq 'winget-pkgs'
+    }
+    Should -Invoke Invoke-WinGetSubmissionCandidateBranchCleanup -ModuleName WinGetSubmission -Exactly 1
+    @($Script:SubmissionTask.Logs.Where({ $_.Message -like '*No pull request uses the candidate branch DumplingsBot:Vendor.Package-2.0-*after the creation failure*' })) | Should -HaveCount 1
+  }
+
+  It 'keeps the candidate branch when the rejected request still produced a pull request' {
+    Mock New-WinGetGitHubPullRequest -ModuleName WinGetSubmission { throw 'A pull request already exists for DumplingsBot:candidate' }
+    Mock Get-WinGetGitHubPullRequestForHead -ModuleName WinGetSubmission { @([pscustomobject]@{ number = 44 }) }
+
+    { Send-WinGetManifest -Task $Script:SubmissionTask } | Should -Throw '*A pull request already exists*'
+
+    Should -Invoke Invoke-WinGetSubmissionCandidateBranchCleanup -ModuleName WinGetSubmission -Exactly 0
+  }
+
+  It 'keeps the candidate branch when the head lookup fails and rethrows the creation failure' {
+    Mock New-WinGetGitHubPullRequest -ModuleName WinGetSubmission { throw 'PR creation failed' }
+    Mock Get-WinGetGitHubPullRequestForHead -ModuleName WinGetSubmission { throw 'head lookup failed' }
+
+    { Send-WinGetManifest -Task $Script:SubmissionTask } | Should -Throw '*PR creation failed*'
+
+    Should -Invoke Invoke-WinGetSubmissionCandidateBranchCleanup -ModuleName WinGetSubmission -Exactly 0
+    $Script:SubmissionTask.Logs.Where({ $_.Level -eq 'Warning' }).Message | Should -BeLike '*Failed to check whether any pull request uses the candidate branch DumplingsBot:*head lookup failed*'
+  }
+
+  It 'forks at the newer of the reference history and the manifest version update' {
+    Mock ConvertFrom-WinGetManifestYaml -ModuleName WinGetSubmission { [pscustomobject]@{ Installers = @(); ManifestVersion = '1.12.0' } }
+    Mock Update-WinGetManifest -ModuleName WinGetSubmission { [pscustomobject]@{ Installers = @(); ManifestVersion = '1.28.0' } }
+    Mock Get-WinGetGitHubSubmissionCommit -ModuleName WinGetSubmission { [pscustomobject]@{ sha = ('d' * 40); Path = 'manifests/v/Vendor/Package/1.0'; commit = [pscustomobject]@{ committer = [pscustomobject]@{ date = '2026-01-01T00:00:00Z' } } } }
+    Mock Get-WinGetGitHubManifestVersionCommit -ModuleName WinGetSubmission { [pscustomobject]@{ sha = ('e' * 40); commit = [pscustomobject]@{ committer = [pscustomobject]@{ date = '2026-11-11T17:34:17Z' } } } }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke Get-WinGetGitHubManifestVersionCommit -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { $ManifestVersion -eq '1.28.0' -and $RepoOwner -eq 'microsoft' -and $RepoBranch -eq 'master' }
+    Should -Invoke New-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { $SourceSha -eq ('e' * 40) }
+  }
+
+  It 'keeps the reference history that is newer than the manifest version update' {
+    Mock ConvertFrom-WinGetManifestYaml -ModuleName WinGetSubmission { [pscustomobject]@{ Installers = @(); ManifestVersion = '1.12.0' } }
+    Mock Update-WinGetManifest -ModuleName WinGetSubmission { [pscustomobject]@{ Installers = @(); ManifestVersion = '1.28.0' } }
+    Mock Get-WinGetGitHubSubmissionCommit -ModuleName WinGetSubmission { [pscustomobject]@{ sha = ('d' * 40); Path = 'manifests/v/Vendor/Package/1.0'; commit = [pscustomobject]@{ committer = [pscustomobject]@{ date = '2026-12-01T00:00:00Z' } } } }
+    Mock Get-WinGetGitHubManifestVersionCommit -ModuleName WinGetSubmission { [pscustomobject]@{ sha = ('e' * 40); commit = [pscustomobject]@{ committer = [pscustomobject]@{ date = '2026-11-11T17:34:17Z' } } } }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke New-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { $SourceSha -eq ('d' * 40) }
+  }
+
+  It 'does not look up a manifest version update when the version is unchanged' {
+    Mock ConvertFrom-WinGetManifestYaml -ModuleName WinGetSubmission { [pscustomobject]@{ Installers = @(); ManifestVersion = '1.28.0' } }
+    Mock Update-WinGetManifest -ModuleName WinGetSubmission { [pscustomobject]@{ Installers = @(); ManifestVersion = '1.28.0' } }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke Get-WinGetGitHubManifestVersionCommit -ModuleName WinGetSubmission -Exactly 0
+    Should -Invoke New-WinGetGitHubBranch -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { $SourceSha -eq ('a' * 40) }
+  }
+
+  It 'deletes the published localization file its authored replacement no longer declares' {
+    Mock Get-WinGetGitHubPackageVersion -ModuleName WinGetSubmission { '2.0' }
+    Mock ConvertFrom-WinGetManifestYaml -ModuleName WinGetSubmission {
+      @{
+        Installers          = @()
+        DefaultLocalization = [ordered]@{ PackageLocale = 'en-US' }
+        Localizations       = @([ordered]@{ PackageLocale = 'en-US' }, [ordered]@{ PackageLocale = 'fr' })
+      }
+    }
+    Mock ConvertTo-WinGetManifestYaml -ModuleName WinGetSubmission {
+      @{ Version = 'candidate manifest'; Installer = 'candidate installer'; Locale = [ordered]@{ 'en-US' = 'a'; 'fr-FR' = 'b' } }
+    }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke Add-WinGetGitHubManifests -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter {
+      @($RemovePath).Count -eq 1 -and $RemovePath[0] -ceq 'manifests/v/Vendor/Package/2.0/Vendor.Package.locale.fr.yaml'
+    }
+    $Script:SubmissionTask.Logs.Message | Should -Contain 'Removing the replaced localization manifest manifests/v/Vendor/Package/2.0/Vendor.Package.locale.fr.yaml'
+  }
+
+  It 'deletes nothing when the submission writes a version the repository does not publish' {
+    Mock ConvertTo-WinGetManifestYaml -ModuleName WinGetSubmission {
+      @{ Version = 'candidate manifest'; Installer = 'candidate installer'; Locale = [ordered]@{ 'en-US' = 'a' } }
+    }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke Add-WinGetGitHubManifests -ModuleName WinGetSubmission -Exactly 1 -ParameterFilter { @($RemovePath).Count -eq 0 }
+    @($Script:SubmissionTask.Logs.Message | Where-Object -FilterScript { $_ -like 'Removing the replaced localization manifest*' }) | Should -BeNullOrEmpty
+  }
+
+  It 'closes the issues and removes the fork branch a merged pull request left behind' {
+    Mock Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission {
+      @{ items = @([pscustomobject]@{ number = 43; pull_request = [pscustomobject]@{ merged_at = '2026-11-28T00:00:00Z' } }) }
+    } -ParameterFilter { $Query -like '*is:merged*' }
+    # The completion reads and writes GitHub inside the repository module, so its calls are mocked there.
+    Mock Get-WinGetGitHubPullRequest -ModuleName WinGetGitHubRepo {
+      [pscustomobject]@{
+        merged = $true
+        title  = 'New version: Vendor.Package version 2.0 (fixes #91)'
+        body   = 'Also closes octo/repo#34'
+        head   = [pscustomobject]@{ ref = 'candidate'; repo = [pscustomobject]@{ name = 'winget-pkgs'; owner = [pscustomobject]@{ login = 'DumplingsBot' } } }
+      }
+    }
+    Mock Invoke-GitHubApi -ModuleName WinGetGitHubRepo { [pscustomobject]@{ state = 'open' } }
+    Mock Get-WinGetGitHubPullRequestForHead -ModuleName WinGetGitHubRepo { @() }
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo { [pscustomobject]@{ object = [pscustomobject]@{ sha = 'a' * 40 } } }
+    Mock Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo {}
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    $Closed = @($Script:SubmissionTask.Logs.Message | Where-Object -FilterScript { $_ -like 'Closed the issues merged pull request #43 named:*' })
+    $Closed | Should -HaveCount 1
+    $Closed[0] | Should -BeLike '*#91*'
+    $Closed[0] | Should -BeLike '*octo/repo#34*'
+    @($Script:SubmissionTask.Logs.Message | Where-Object -FilterScript { $_ -like 'Removed the branch DumplingsBot:candidate that merged pull request #43 left behind' }) | Should -HaveCount 1
+    # One request closes each issue, and the branch is read once before it is removed.
+    Should -Invoke Invoke-GitHubApi -ModuleName WinGetGitHubRepo -Times 2 -Exactly -ParameterFilter { $Method -eq 'Patch' }
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 1 -Exactly -ParameterFilter { $RepoBranch -eq 'candidate' }
+    Should -Invoke Remove-WinGetGitHubBranch -ModuleName WinGetGitHubRepo -Times 1 -Exactly -ParameterFilter { $Name -eq 'candidate' -and $RepoOwner -eq 'DumplingsBot' }
+  }
+
+  It 'leaves the merged pull requests alone in dry mode' {
+    $Global:DumplingsPreference.Dry = $true
+    Mock Find-WinGetGitHubPullRequest -ModuleName WinGetSubmission {
+      @{ items = @([pscustomobject]@{ number = 43; pull_request = [pscustomobject]@{ merged_at = '2026-11-28T00:00:00Z' } }) }
+    } -ParameterFilter { $Query -like '*is:merged*' }
+    Mock Complete-WinGetGitHubMergedPullRequest -ModuleName WinGetSubmission { throw 'Dry mode must not complete a merged pull request.' }
+
+    Send-WinGetManifest -Task $Script:SubmissionTask
+
+    Should -Invoke Complete-WinGetGitHubMergedPullRequest -ModuleName WinGetSubmission -Times 0 -Exactly
+    $Script:SubmissionTask.Logs.Message | Should -Contain 'Skip completing merged pull requests in dry mode'
   }
 
   AfterAll {
@@ -641,5 +874,86 @@ Describe 'Select-WinGetPullRequestForClosure' -Tag Unit {
     $Selected = @(Select-WinGetPullRequestForClosure -PullRequest $PullRequests -ExcludedNumber 10, 12)
 
     $Selected.number | Should -Be @(11)
+  }
+}
+
+Describe 'Resolve-WinGetSubmissionReference' -Tag Unit {
+  BeforeEach {
+    $Script:ReferenceLogs = [System.Collections.Generic.List[object]]::new()
+    $Script:ReferenceTask = [pscustomobject]@{}
+    $Script:ReferenceTask | Add-Member -MemberType ScriptMethod -Name Log -Value {
+      param($Message, $Level)
+      $Script:ReferenceLogs.Add([pscustomobject]@{ Message = $Message; Level = $Level })
+    }
+    $Script:ReferenceParameters = @{
+      Task               = $Script:ReferenceTask
+      PackageIdentifier  = 'Vendor.Package'
+      PackageVersion     = '1.2.3'
+      UpstreamRepoOwner  = 'microsoft'
+      UpstreamRepoName   = 'winget-pkgs'
+      UpstreamRepoBranch = 'master'
+      OriginRepoOwner    = 'DumplingsBot'
+      OriginRepoName     = 'winget-pkgs'
+      OriginRepoBranch   = 'master'
+      RootPath           = 'manifests'
+    }
+  }
+
+  It 'uses the newest commit the submission depends on' {
+    Mock Get-WinGetGitHubSubmissionCommit -ModuleName WinGetSubmission { [pscustomobject]@{ sha = ('a' * 40); commit = [pscustomobject]@{ committer = [pscustomobject]@{ date = '2026-11-11T17:34:17Z' } }; Path = 'manifests/v/Vendor/Package/1.2.3' } }
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { throw 'Must not resolve the origin head' }
+
+    $Reference = Resolve-WinGetSubmissionReference @Script:ReferenceParameters
+
+    $Reference.RepoOwner | Should -BeExactly 'microsoft'
+    $Reference.RepoName | Should -BeExactly 'winget-pkgs'
+    $Reference.RepoBranch | Should -BeExactly 'master'
+    $Reference.Sha | Should -Be ('a' * 40)
+    $Reference.Date | Should -Be '2026-11-11T17:34:17Z'
+    Should -Invoke Get-WinGetGitHubSubmissionCommit -ModuleName WinGetSubmission -Times 1 -Exactly -ParameterFilter { $PackageVersion -eq '1.2.3' }
+    $Script:ReferenceLogs | Should -HaveCount 1
+    $Script:ReferenceLogs[0].Level | Should -BeExactly 'Verbose'
+    $Script:ReferenceLogs[0].Message | Should -BeLike '*manifests/v/Vendor/Package/1.2.3*'
+  }
+
+  It 'falls back to the origin head when the submission has no upstream history' {
+    Mock Get-WinGetGitHubSubmissionCommit -ModuleName WinGetSubmission { }
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { [pscustomobject]@{ object = [pscustomobject]@{ sha = ('b' * 40) } } }
+
+    $Reference = Resolve-WinGetSubmissionReference @Script:ReferenceParameters
+
+    $Reference.RepoOwner | Should -BeExactly 'DumplingsBot'
+    $Reference.Sha | Should -Be ('b' * 40)
+    $Reference.Date | Should -BeNullOrEmpty
+  }
+
+  It 'keeps the local checkout as the reference source and only falls back for the branch base' {
+    Mock Get-WinGetGitHubSubmissionCommit -ModuleName WinGetSubmission { }
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { throw 'Must not resolve the origin head' }
+
+    $Reference = Resolve-WinGetSubmissionReference @Script:ReferenceParameters -LocalRepository
+
+    $Reference.RepoOwner | Should -BeExactly 'DumplingsBot'
+    $Reference.Sha | Should -BeNullOrEmpty
+    Should -Invoke Get-WinGetGitHubBranch -ModuleName WinGetSubmission -Times 0 -Exactly
+  }
+
+  It 'warns and falls back when the upstream history lookup fails' {
+    Mock Get-WinGetGitHubSubmissionCommit -ModuleName WinGetSubmission { throw 'boom' }
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { [pscustomobject]@{ object = [pscustomobject]@{ sha = ('b' * 40) } } }
+
+    $Reference = Resolve-WinGetSubmissionReference @Script:ReferenceParameters
+
+    $Reference.Sha | Should -Be ('b' * 40)
+    $Script:ReferenceLogs | Should -HaveCount 1
+    $Script:ReferenceLogs[0].Level | Should -BeExactly 'Warning'
+    $Script:ReferenceLogs[0].Message | Should -BeLike '*boom*'
+  }
+
+  It 'throws when neither the upstream history nor the origin head is available' {
+    Mock Get-WinGetGitHubSubmissionCommit -ModuleName WinGetSubmission { }
+    Mock Get-WinGetGitHubBranch -ModuleName WinGetSubmission { [pscustomobject]@{ object = [pscustomobject]@{ sha = '' } } }
+
+    { Resolve-WinGetSubmissionReference @Script:ReferenceParameters } | Should -Throw '*did not return a commit SHA*'
   }
 }
